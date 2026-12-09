@@ -134,3 +134,38 @@ def test_replace_success_preserves_backup(app, tmp_path):
     app._replace_binary(new, dest, stage)
     assert dest.read_bytes() == b"new"
     assert (tmp_path / "bin.old").read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("scenario", ["pending", "apply_error", "restart_error", "success"])
+def test_component_relink_reports_actual_restart(app, tmp_path, monkeypatch, scenario):
+    import asyncio
+
+    cfg = app.parse_config("tunnels: {a: {port: 1081, cmd: hysteria client}}")
+    unit = "pp-a.service"
+    (tmp_path / unit).touch()
+    calls = []
+
+    async def apply():
+        if scenario == "apply_error":
+            raise RuntimeError("reload failed")
+        return {"warnings": [], "restarted": []}
+
+    async def status(units):
+        return {unit: {"active": "active"}}
+
+    async def sctl(*args):
+        calls.append(args)
+        return (1, "", "restart failed") if scenario == "restart_error" else (0, "", "")
+
+    monkeypatch.setattr(app, "UNIT_DIR", tmp_path)
+    monkeypatch.setattr(app, "load_state", lambda: None)
+    monkeypatch.setattr(app, "pending_apply", lambda: scenario == "pending")
+    monkeypatch.setattr(app, "apply_config", apply)
+    monkeypatch.setattr(app, "units_status", status)
+    monkeypatch.setattr(app, "sctl", sctl)
+    monkeypatch.setattr(app, "touch", lambda *args: None)
+    monkeypatch.setattr(app, "kick", lambda *args: None)
+    restarted, warnings = asyncio.run(app._relink_and_restart(cfg, "hysteria"))
+    assert restarted == ([unit] if scenario == "success" else [])
+    assert bool(warnings) == (scenario != "success")
+    assert calls == ([("try-restart", unit)] if scenario in ("success", "restart_error") else [])

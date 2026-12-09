@@ -409,7 +409,7 @@ PP_MAIN=/tmp/pp python app.py       # панель на тестовом кат�
 - Весь backend — один файл `app.py` (FastAPI), интерфейс — `static/index.html` без сборки,
   `pp-run` — bash.
 - Тесты в `tests/`: разбор конфига, генерация units и конфигов, обновления, API и проверка портов.
-- CI (`.github/workflows/ci.yml`) прогоняет ruff, pytest на Python 3.10–3.13, shellcheck,
+- CI (`.github/workflows/ci.yml`) прогоняет ruff, pytest на Python 3.10, 3.12, 3.13 и 3.14, shellcheck,
   синтаксис JS и проверку примера конфига.
 
 История изменений — [CHANGELOG.md](CHANGELOG.md). Лицензия — [MIT](LICENSE).

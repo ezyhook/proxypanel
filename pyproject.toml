@@ -1,6 +1,6 @@
 [project]
 name = "proxypanel"
-version = "0.9.0"
+version = "0.9.1"
 description = "Локальная веб-панель для SOCKS/HTTP-туннелей на Linux: ssh, hysteria2, wireproxy, sing-box, wg-obfuscator"
 readme = "README.md"
 license = { text = "MIT" }

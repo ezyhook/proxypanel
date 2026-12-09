@@ -31,7 +31,7 @@ CLI:
 """
 from __future__ import annotations
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 import asyncio
 import collections
@@ -2497,21 +2497,32 @@ async def _relink_and_restart(cfg: dict | None, binname: str) -> tuple[list[str]
     warnings: list[str] = []
     applied_before = UNIT_DIR.exists() and any(p.name != PANEL_UNIT for p in UNIT_DIR.glob(f"{PREFIX}*.service"))
     load_state()
-    pending = conf_hash() != STATE.get("applied_hash")
-    if cfg and applied_before and not pending:  # на свежей установке пример-конфиг не применяем
-        try:
-            await apply_config()  # перепишет ExecStart sing-box, если бинарь переехал в ~/main/bin
-        except ConfigError as e:
-            warnings.append(f"конфиг не применён: {e}")
-    elif cfg and applied_before and pending:
-        warnings.append("в конфиге есть неприменённые изменения — нажмите «Применить», чтобы туннели "
-                        "перешли на новый бинарь")
+    if not cfg or not applied_before:
+        return [], warnings
+    if pending_apply():
+        warnings.append("в конфиге есть неприменённые изменения — сначала завершите «Применить», "
+                        "затем перезапустите нужные туннели")
+        return [], warnings
+    try:
+        report = await apply_config()  # перепишет ExecStart sing-box, если бинарь переехал в ~/main/bin
+    except (ConfigError, RuntimeError, OSError) as e:
+        return [], [f"конфиг не применён: {e}; перезапуск пропущен"]
+    warnings.extend(report["warnings"])
     units = affected_units(cfg, binname)
+    status = await units_status(units)
+    restarted = []
     touch(*units)
     for u in units:
-        await sctl("try-restart", u)
-    kick(*((cfg or {}).get("tunnels") or {}), ENTRY)
-    return units, warnings
+        if u in report["restarted"]:
+            restarted.append(u)
+        elif status.get(u, {}).get("active") == "active":
+            rc, out, err = await sctl("try-restart", u)
+            if rc:
+                warnings.append(f"{u}: try-restart: {(err or out).strip() or rc}")
+            else:
+                restarted.append(u)
+    kick(*cfg["tunnels"], ENTRY)
+    return restarted, warnings
 
 
 async def install_component(name: str, require_verified: bool = False) -> dict:
