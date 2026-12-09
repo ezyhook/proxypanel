@@ -426,7 +426,7 @@ def parse_config(text: str) -> dict:
     if not isinstance(tunnels, dict) or not isinstance(groups, dict):
         raise ConfigError("tunnels и groups должны быть словарями")
     for name, t in tunnels.items():
-        if not isinstance(name, str) or not NAME_RE.match(name) or name in RESERVED \
+        if not isinstance(name, str) or not NAME_RE.fullmatch(name) or name in RESERVED \
                 or name.endswith(("-obfs", "-http")):
             raise ConfigError(f"недопустимое имя туннеля {name!r}: a-z 0-9 - _, до 40 символов, "
                               "без суффиксов -obfs/-http (они заняты служебными unit'ами)")
@@ -543,17 +543,17 @@ def parse_config(text: str) -> dict:
         if not isinstance(t["requires"], list):
             raise ConfigError(f"туннель {name}: requires — список имён туннелей")
         for r in t["requires"]:
-            if r not in tunnels:
+            if not isinstance(r, str) or r not in tunnels:
                 raise ConfigError(f"туннель {name}: requires ссылается на неизвестный {r!r}")
         env = t.get("env") or {}
-        if not isinstance(env, dict) or any(not ENV_RE.match(str(k)) for k in env):
+        if not isinstance(env, dict) or any(not isinstance(k, str) or not ENV_RE.fullmatch(k) for k in env):
             raise ConfigError(f"туннель {name}: env должен быть словарём ИМЯ: значение")
         t["env"] = env
 
     # ── группы (только для комбинатора) ──
     exits = {n for n, t in tunnels.items() if t["exit"]}
     for g, gd in groups.items():
-        if not isinstance(g, str) or not NAME_RE.match(g) or g in RESERVED or g in tunnels:
+        if not isinstance(g, str) or not NAME_RE.fullmatch(g) or g in RESERVED or g in tunnels:
             raise ConfigError(f"недопустимое имя группы {g!r}")
         if not isinstance(gd, dict) or gd.get("type") not in ("urltest", "selector"):
             raise ConfigError(f"группа {g}: type должен быть urltest или selector")
@@ -707,7 +707,7 @@ def parse_config(text: str) -> dict:
     targets = run_targets(cfg)
     cfg["apps"] = cfg.get("apps") or {}
     for a, ad in cfg["apps"].items():
-        if not isinstance(a, str) or not NAME_RE.match(a):
+        if not isinstance(a, str) or not NAME_RE.fullmatch(a):
             raise ConfigError(f"недопустимое имя приложения {a!r}")
         if not isinstance(ad, dict) or not isinstance(ad.get("cmd"), str) or not ad["cmd"].strip():
             raise ConfigError(f"приложение {a}: нужен cmd")
@@ -720,7 +720,7 @@ def parse_config(text: str) -> dict:
             if any(c in str(ad.get(key, "")) for c in "\r\n"):
                 raise ConfigError(f"приложение {a}: {key} — в одну строку")
     for c in cfg["updates"]["components"]:
-        if not isinstance(c, str) or not COMP_NAME_RE.match(c):
+        if not isinstance(c, str) or not COMP_NAME_RE.fullmatch(c):
             raise ConfigError(f"updates.components: недопустимое имя компонента {c!r}")
     return cfg
 
@@ -1046,9 +1046,10 @@ def _unit_text(desc: str, script: Path, deps: list[str], restart_sec: int = 3,
     lines += ["", "[Service]", "Type=simple", f"ExecStart={sd_quote(script)}",
               # относительные пути в cmd и конфигах клиентов считаются от каталога конфигов
               f"WorkingDirectory={sd_quote(CONF_DIR)}",
-              "Restart=always", f"RestartSec={restart_sec}",
-              # при падениях подряд пауза растёт до минуты, а не долбит каждые 3 секунды
-              "RestartSteps=6", "RestartMaxDelaySec=60"]
+              "Restart=always", f"RestartSec={restart_sec}"]
+    # Backoff имеет смысл только при положительной начальной задержке меньше максимальной.
+    if 0 < restart_sec < 60:
+        lines += ["RestartSteps=6", "RestartMaxDelaySec=60"]
     if install:
         lines += ["", "[Install]", "WantedBy=default.target"]
     return "\n".join(lines) + "\n"

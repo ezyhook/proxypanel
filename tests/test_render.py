@@ -17,6 +17,20 @@ def test_unit_has_workdir_backoff_and_deps(app):
     assert "WantedBy=default.target" in u
 
 
+def test_restart_backoff_boundaries(app):
+    for delay in (0, 60, 120, 3600):
+        cfg = app.parse_config(f"tunnels:\n  a: {{port: 1081, cmd: x, restart_sec: {delay}}}\n")
+        unit = app.render_unit("a", cfg["tunnels"]["a"], cfg)
+        assert f"RestartSec={delay}\n" in unit
+        assert "RestartSteps=" not in unit
+        assert "RestartMaxDelaySec=" not in unit
+    for delay in (1, 3, 59):
+        cfg = app.parse_config(f"tunnels:\n  a: {{port: 1081, cmd: x, restart_sec: {delay}}}\n")
+        unit = app.render_unit("a", cfg["tunnels"]["a"], cfg)
+        assert "RestartSteps=6\n" in unit
+        assert "RestartMaxDelaySec=60\n" in unit
+
+
 def test_sd_quote(app):
     assert app.sd_quote("/a/b.sh") == "/a/b.sh"
     assert app.sd_quote("/my dir/b.sh") == '"/my dir/b.sh"'

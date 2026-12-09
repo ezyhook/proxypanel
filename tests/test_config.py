@@ -71,6 +71,16 @@ def test_field_types(app):
     assert "в одну строку" in err(app, 'tunnels:\n  a: {port: 1081, cmd: x, description: "a\\nExecStartPre=evil"}\n')
 
 
+@pytest.mark.parametrize("snippet", [
+    'tunnels:\n  "a\\n": {port: 1081, cmd: x}\n',
+    'tunnels:\n  a: {port: 1081, cmd: x, env: {"A\\n": x}}\n',
+    'tunnels:\n  a: {port: 1081, cmd: x, env: {1: x}}\n',
+    'tunnels:\n  a: {port: 1081, cmd: x, requires: [[a]]}\n',
+])
+def test_invalid_unit_identifiers(app, snippet):
+    assert err(app, snippet)
+
+
 def test_requires_and_via_references(app):
     assert "неизвестный" in err(app, "tunnels:\n  a: {port: 1081, cmd: x, requires: [nope]}\n")
     assert "цикл в via" in err(app, "tunnels:\n  a: {port: 1081, via: b, cmd: ssh h}\n  b: {port: 1082, via: a, cmd: ssh h}\n")
