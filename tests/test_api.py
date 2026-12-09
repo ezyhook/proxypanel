@@ -72,6 +72,7 @@ def test_put_config_validates_and_force(client, app):
     assert app.CONF_FILE.read_text() == "tunnels: [\n"
     assert app.CONF_FILE.with_suffix(".yaml.bak").read_text() == "tunnels: {}\n"
     assert oct(app.CONF_FILE.stat().st_mode & 0o777) == "0o600"
+    assert app.CONF_FILE.with_suffix(".yaml.bak").stat().st_mode & 0o777 == 0o600
 
 
 def test_put_config_ok_reports_pending(client, app):

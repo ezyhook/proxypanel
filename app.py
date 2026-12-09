@@ -44,9 +44,11 @@ import secrets
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import zipfile
 from contextlib import asynccontextmanager
@@ -1142,32 +1144,34 @@ def build_singbox(cfg: dict) -> dict:
 
 def write_if_changed(path: Path, content: str | bytes, mode: int | None = None) -> bool:
     data = content.encode() if isinstance(content, str) else content
-    if path.exists() and path.read_bytes() == data:
+    unchanged = not path.is_symlink() and path.is_file() and path.read_bytes() == data
+    if unchanged and (mode is None or stat.S_IMODE(path.stat().st_mode) == mode):
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    # создаём сразу с нужными правами: иначе файл с ключами пару миллисекунд был бы 0644
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode if mode is not None else 0o644)
+    # Уникальный файл, O_EXCL, права 600 с момента создания; замена в том же каталоге.
+    fd, filename = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(filename)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        if mode is not None:
-            os.chmod(tmp, mode)  # umask мог срезать биты
+            if mode is not None:
+                os.fchmod(f.fileno(), mode)
         os.replace(tmp, path)
-    except BaseException:
+    finally:
         tmp.unlink(missing_ok=True)
-        raise
-    return True
+    # Исправление только прав не требует перезапуска туннеля.
+    return not unchanged
 
 
 def secure_dirs() -> None:
     """В каталоге конфигов лежат ключи WireGuard, пароли — только для владельца."""
     for d in (CONF_DIR, RUN_DIR):
-        d.mkdir(parents=True, exist_ok=True)
-        try:
-            d.chmod(0o700)
-        except OSError:
-            pass
+        d.mkdir(parents=True, mode=0o700, exist_ok=True)
+        d.chmod(0o700)
+    # Только известные файлы панели, не пользовательские конфиги/внешние ссылки.
+    for path in (CONF_FILE, CONF_FILE.with_suffix(".yaml.bak"), SECRET_FILE, SINGBOX_JSON, STATE_FILE):
+        if not path.is_symlink() and path.is_file() and stat.S_IMODE(path.stat().st_mode) != 0o600:
+            write_if_changed(path, path.read_bytes(), 0o600)
 
 
 # ─────────────────────────────── процессы ──────────────────────────────
@@ -1556,11 +1560,15 @@ def preflight(cfg: dict, st: dict[str, dict]) -> dict[str, list[str]]:
 async def _singbox_check(binary: str | None, conf: dict, label: str) -> None:
     if not binary:
         return
-    tmp = RUN_DIR / f".check-{label}.json"
-    tmp.parent.mkdir(parents=True, exist_ok=True)
-    tmp.write_text(json.dumps(conf, ensure_ascii=False))
-    rc, out, err = await run(binary, "check", "-c", str(tmp))
-    tmp.unlink(missing_ok=True)
+    secure_dirs()
+    fd, filename = tempfile.mkstemp(prefix=".check-", suffix=".json", dir=RUN_DIR)
+    tmp = Path(filename)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(conf, f, ensure_ascii=False)
+        rc, out, err = await run(binary, "check", "-c", str(tmp))
+    finally:
+        tmp.unlink(missing_ok=True)
     if rc != 0:
         msg = re.sub(r"\x1b\[[0-9;]*m", "", (err or out)).strip()  # без цветовых кодов терминала
         msg = msg.replace(str(tmp), f"конфиг {label}")
@@ -2450,6 +2458,7 @@ async def updates_loop() -> None:
 # ─────────────────────────────── FastAPI ───────────────────────────────
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    secure_dirs()
     load_state()
     NOTIFY_STATE["available"] = shutil.which("notify-send") is not None
     tasks = [asyncio.create_task(f()) for f in (health_loop, resume_watch, monitor_loop, updates_loop)]
@@ -2739,9 +2748,9 @@ async def put_config(body: dict = Body(...)):
         if not force:
             raise
         error = str(e)
-    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    secure_dirs()
     if CONF_FILE.exists() and CONF_FILE.read_text() != text:
-        shutil.copy2(CONF_FILE, CONF_FILE.with_suffix(".yaml.bak"))
+        write_if_changed(CONF_FILE.with_suffix(".yaml.bak"), CONF_FILE.read_bytes(), 0o600)
     changed = write_if_changed(CONF_FILE, text, 0o600)
     if changed:
         event("info", "конфиг", "сохранён" + (" с ошибкой: " + error.splitlines()[0][:120] if error else ""))
