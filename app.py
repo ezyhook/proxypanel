@@ -1227,6 +1227,7 @@ def touch(*units: str) -> None:
 # ─────────────────────────── события и уведомления ──────────────────────────
 EVENTS: collections.deque = collections.deque(maxlen=300)
 NOTIFY_LAST: dict[str, float] = {}
+_NOTIFY_PENDING: set[str] = set()
 NOTIFY_STATE: dict[str, Any] = {"available": None, "last_error": None}
 _BG: set[asyncio.Task] = set()
 ICONS = {"crash": "dialog-warning", "down": "network-error", "recover": "network-transmit-receive",
@@ -1260,23 +1261,60 @@ def _session_env() -> dict[str, str]:
     return env
 
 
+async def notification_owner(env: dict[str, str]) -> bool | None:
+    """Не активируем сервис уведомлений до входа в графическую сессию."""
+    address = env.get("DBUS_SESSION_BUS_ADDRESS")
+    bus = f"--address={address}" if address else "--user"
+    rc, out, _ = await run("busctl", bus, "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                           "org.freedesktop.DBus", "NameHasOwner", "s", "org.freedesktop.Notifications",
+                           timeout=3, env=env)
+    if rc == 0 and out.strip() in ("b true", "b false"):
+        return out.strip() == "b true"
+    return None
+
+
 async def desktop_notify(kind: str, key: str, title: str, body: str, urgency: str = "normal",
                          force: bool = False) -> bool:
     cfg = try_config()
     n = (cfg or DEFAULTS)["notify"]
     if not force and (not n["enabled"] or not n.get(f"on_{kind}", True)):
         return False
-    now = time.time()
-    if not force and kind not in ("recover", "update") and now - NOTIFY_LAST.get(key, 0) < n["cooldown"]:
+    now = time.monotonic()
+    if not force and key in _NOTIFY_PENDING:
         return False
-    NOTIFY_LAST[key] = now
+    if not force and kind not in ("recover", "update") and key in NOTIFY_LAST:
+        if now - NOTIFY_LAST[key] < n["cooldown"]:
+            return False
     exe = shutil.which("notify-send")
     NOTIFY_STATE["available"] = exe is not None
     if not exe:
         NOTIFY_STATE["last_error"] = "notify-send не найден (sudo apt install libnotify-bin)"
         return False
-    env = _session_env()
+    if not force:
+        _NOTIFY_PENDING.add(key)
+    try:
+        env = _session_env()
+        owner = await notification_owner(env)
+        if owner is not True:
+            NOTIFY_STATE["last_error"] = ("нет активного D-Bus-сервиса уведомлений" if owner is False
+                                          else "не удалось проверить D-Bus-сервис уведомлений")
+            return False
+        ok = await _send_notification(exe, kind, title, body, urgency, env, (cfg or DEFAULTS)["panel"]["port"])
+        if ok and not force:
+            NOTIFY_LAST[key] = time.monotonic()
+        return ok
+    finally:
+        if not force:
+            _NOTIFY_PENDING.discard(key)
+
+
+async def _send_notification(exe: str, kind: str, title: str, body: str, urgency: str,
+                             env: dict[str, str], port: int) -> bool:
     base = [exe, "-a", "ProxyPanel", "-i", ICONS.get(kind, "dialog-information"), "-u", urgency]
+    if kind == "test":  # API не должен ждать закрытия уведомления или клика
+        rc, _, err = await run(*base, title, body, timeout=10, env=env)
+        NOTIFY_STATE["last_error"] = None if rc == 0 else (err.strip()[:300] or f"notify-send: код {rc}")
+        return rc == 0
     try:
         proc = await asyncio.create_subprocess_exec(
             *base, "--action=open=Открыть панель", title, body,
@@ -1285,22 +1323,28 @@ async def desktop_notify(kind: str, key: str, title: str, body: str, urgency: st
         NOTIFY_STATE["last_error"] = f"notify-send: {e}"
         return False
     try:
-        # с --action notify-send ждёт клика или закрытия уведомления
         out, err = await asyncio.wait_for(proc.communicate(), 600)
-    except asyncio.TimeoutError:
-        proc.kill()
-        return True
-    if proc.returncode != 0:  # старый notify-send без --action, или нет графической сессии
+    except (asyncio.TimeoutError, asyncio.CancelledError) as e:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.communicate()
+        if isinstance(e, asyncio.CancelledError):
+            raise
+        # Уведомление могло быть показано, но результат неизвестен.
+        NOTIFY_STATE["last_error"] = "notify-send: результат не подтверждён за 600 с"
+        return False
+    if proc.returncode != 0:  # старый notify-send без --action
         rc, _, err2 = await run(*base, title, body, timeout=10, env=env)
         if rc != 0:
-            NOTIFY_STATE["last_error"] = (err2 or err.decode(errors="replace")).strip()[:300]
+            NOTIFY_STATE["last_error"] = (err2 or err.decode(errors="replace")).strip()[:300] or f"notify-send: код {rc}"
             return False
         NOTIFY_STATE["last_error"] = None
         return True
     NOTIFY_STATE["last_error"] = None
     if out.decode().strip() == "open":
-        panel = (cfg or DEFAULTS)["panel"]
-        url = f"http://127.0.0.1:{panel['port']}/"
+        url = f"http://127.0.0.1:{port}/"
         for opener in (["xdg-open", url], ["gio", "open", url]):
             if (await run(*opener, timeout=10, env=env))[0] == 0:
                 break
@@ -2681,9 +2725,9 @@ async def api_events():
 
 @app.post("/api/notify/test")
 async def api_notify_test():
-    ok = await asyncio.wait_for(desktop_notify(
+    ok = await desktop_notify(
         "test", "test", "ProxyPanel", "Тестовое уведомление: так будут выглядеть сообщения о туннелях",
-        force=True), timeout=15) if shutil.which("notify-send") else False
+        force=True)
     if not ok:
         raise HTTPException(500, NOTIFY_STATE.get("last_error") or "уведомление не показано")
     return {"ok": True}
