@@ -51,6 +51,9 @@ def test_panel_listen_must_be_loopback(app):
 @pytest.mark.parametrize("snippet,msg", [
     ("health: {interval: 0}", "health.interval"),
     ("health: {timeout: fast}", "health.timeout"),
+    ("health: {startup_grace: -1}", "health.startup_grace"),
+    ("health: {startup_grace: 301}", "health.startup_grace"),
+    ("health: {startup_grace: true}", "health.startup_grace"),
     ("notify: {fail_threshold: 1.5}", "notify.fail_threshold"),
     ("updates: {check_interval_h: -1}", "updates.check_interval_h"),
 ])

@@ -181,6 +181,7 @@ groups:
 health:
   interval: 30
   ip_interval: 300
+  startup_grace: 10          # секунд после запуска unit; 0 — без ожидания
   timeout: 8
 
 notify:

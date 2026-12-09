@@ -130,6 +130,7 @@ DEFAULTS: dict[str, Any] = {
     "health": {
         "interval": 30,
         "ip_interval": 300,
+        "startup_grace": 10,  # не проверять только что запущенный туннель
         "timeout": 8,
         "url": "https://www.gstatic.com/generate_204",
         "ip_url": "https://ipinfo.io/json",
@@ -730,6 +731,7 @@ def _validate_settings(cfg: dict) -> None:
     num("health.interval", 3, 86400)
     num("health.ip_interval", 10, 86400 * 7)
     num("health.timeout", 1, 120)
+    num("health.startup_grace", 0, 300)
     num("notify.fail_threshold", 1, 100, integer=True)
     num("notify.cooldown", 0, 86400 * 7)
     num("updates.check_interval_h", 0.1, 24 * 30)
@@ -1188,13 +1190,14 @@ async def units_status(units: list[str]) -> dict[str, dict]:
         return {}
     _, out, _ = await sctl("show", "--timestamp=unix", *units, "-p",
                             "Id,LoadState,ActiveState,SubState,MainPID,UnitFileState,"
-                            "ActiveEnterTimestamp,NRestarts")
+                            "ActiveEnterTimestamp,ActiveEnterTimestampMonotonic,NRestarts")
     res: dict[str, dict] = {}
     for block in out.strip().split("\n\n"):
         d = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
         if "Id" not in d:
             continue
         ts = d.get("ActiveEnterTimestamp", "")
+        mono = d.get("ActiveEnterTimestampMonotonic", "")
         res[d["Id"]] = {
             "loaded": d.get("LoadState") == "loaded",
             "active": d.get("ActiveState", "unknown"),
@@ -1202,6 +1205,7 @@ async def units_status(units: list[str]) -> dict[str, dict]:
             "pid": int(d.get("MainPID") or 0),
             "enabled": d.get("UnitFileState", ""),
             "since": int(ts[1:]) if ts.startswith("@") and ts[1:].isdigit() else None,
+            "since_monotonic": int(mono) / 1_000_000 if mono.isdigit() and int(mono) else None,
             "restarts": int(d.get("NRestarts") or 0),
         }
     return res
@@ -1699,12 +1703,15 @@ async def _apply_config() -> dict:
 HEALTH: dict[str, dict] = {}
 HSTATE: dict[str, dict] = {}
 _FORCE_IP: set[str] = set()
+_MANUAL_CHECK: set[str] = set()
 _KICK: asyncio.Event | None = None
 IP_FIELDS = ("ip", "country", "city", "org")
 
 
-def kick(*names: str) -> None:
+def kick(*names: str, immediate: bool = False) -> None:
     _FORCE_IP.update(names)
+    if immediate:
+        _MANUAL_CHECK.update(names)
     if _KICK is not None:
         _KICK.set()
 
@@ -1773,7 +1780,8 @@ def health_transition(cfg: dict, n: str, r: dict, prev: dict) -> None:
         st.update(fails=0, down=False)
 
 
-async def health_cycle() -> None:
+async def health_cycle() -> float | None:
+    """Проверить готовые туннели; вернуть ближайший конец периода запуска (monotonic)."""
     cfg = load_config()
     h = cfg["health"]
     targets: dict[str, tuple[str, int]] = {}  # name -> (unit, SOCKS-порт)
@@ -1787,12 +1795,25 @@ async def health_cycle() -> None:
         targets[ENTRY] = (SINGBOX_UNIT, cfg["singbox"]["port"])
     st = await units_status(sorted({u for u, _ in targets.values()}))
     now = time.time()
+    mono_now = time.monotonic()
+    manual = _MANUAL_CHECK.copy()
+    _MANUAL_CHECK.difference_update(manual)
+    next_ready: float | None = None
     jobs: dict[str, tuple[Any, bool]] = {}
     for n, (unit, port) in targets.items():
-        if st.get(unit, {}).get("active") != "active":
+        state = st.get(unit, {})
+        if state.get("active") != "active":
             HEALTH[n] = {"ok": None, "checked_at": now}
             HSTATE.pop(n, None)
             continue
+        started = state.get("since_monotonic")
+        if n not in manual and h["startup_grace"] > 0 and started is not None and 0 < started <= mono_now:
+            ready = started + h["startup_grace"]
+            if mono_now < ready:
+                HEALTH[n] = {"ok": None, "starting": True}
+                HSTATE.pop(n, None)
+                next_ready = ready if next_ready is None else min(next_ready, ready)
+                continue
         prev = HEALTH.get(n, {})
         need_ip = n in _FORCE_IP or "ip" not in prev or now - prev.get("ip_at", 0) >= h["ip_interval"]
         jobs[n] = (probe(port, h, need_ip, http_ports.get(n)), need_ip)
@@ -1808,20 +1829,24 @@ async def health_cycle() -> None:
                     r[k] = prev[k]
         health_transition(cfg, n, r, prev)
         HEALTH[n] = r
+    return next_ready
 
 
 async def health_loop() -> None:
     global _KICK
     _KICK = asyncio.Event()
     while True:
+        next_ready = None
         try:
-            await health_cycle()
+            next_ready = await health_cycle()
         except ConfigError:
             pass
         except Exception as e:
             print(f"health: {type(e).__name__}: {e}", file=sys.stderr)
         cfg = try_config()
         interval = cfg["health"]["interval"] if cfg else 30
+        if next_ready is not None:
+            interval = min(interval, max(0.1, next_ready - time.monotonic()))
         try:
             await asyncio.wait_for(_KICK.wait(), timeout=interval)
             await asyncio.sleep(1.5)
@@ -2476,7 +2501,8 @@ async def check_now(name: str):
     cfg = load_config()
     if name != "all":
         _known(cfg, name, for_logs=True)
-    kick(*(list(cfg["tunnels"]) + [ENTRY] if name == "all" else [ENTRY if name == "singbox" else name]))
+    kick(*(list(cfg["tunnels"]) + [ENTRY] if name == "all" else [ENTRY if name == "singbox" else name]),
+         immediate=True)
     return {"ok": True}
 
 
