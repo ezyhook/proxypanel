@@ -81,3 +81,56 @@ def test_affected_units(app):
                            "  b: {port: 1084, http_port: 1184, cmd: ssh -N h}\n")
     assert app.affected_units(cfg, "hysteria") == ["pp-h.service"]
     assert set(app.affected_units(cfg, "sing-box")) == {"pp-s.service", "pp-b-http.service"}
+
+
+def test_invalid_digest_rejected(app):
+    with pytest.raises(RuntimeError, match="sha256"):
+        app._expected_sha({"digest": "sha256:invalid", "asset": "x"}, None)
+
+
+@pytest.mark.parametrize("kind", ["raw", "tar", "zip"])
+def test_extract_size_limit(app, tmp_path, kind):
+    p = tmp_path / {"raw": "bin", "tar": "x.tar.gz", "zip": "x.zip"}[kind]
+    if kind == "raw":
+        p.write_bytes(b"12345")
+    elif kind == "tar":
+        p.write_bytes(_tar({"bin": b"12345"}))
+    else:
+        with zipfile.ZipFile(p, "w") as zf:
+            zf.writestr("bin", b"12345")
+    assert app._extract(p, p.name, "bin", limit=5) == b"12345"
+    with pytest.raises(RuntimeError, match="размер"):
+        app._extract(p, p.name, "bin", limit=4)
+
+
+def test_replace_failure_preserves_working_binary(app, tmp_path, monkeypatch):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    new = stage / "bin"
+    new.write_bytes(b"new")
+    dest = tmp_path / "bin"
+    dest.write_bytes(b"old")
+    original_replace = app.os.replace
+
+    def replace(src, target):
+        if src == new:
+            raise OSError("replacement failed")
+        original_replace(src, target)
+
+    monkeypatch.setattr(app.os, "replace", replace)
+    with pytest.raises(OSError, match="replacement failed"):
+        app._replace_binary(new, dest, stage)
+    assert dest.read_bytes() == b"old"
+    assert (tmp_path / "bin.old").read_bytes() == b"old"
+
+
+def test_replace_success_preserves_backup(app, tmp_path):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    new = stage / "bin"
+    new.write_bytes(b"new")
+    dest = tmp_path / "bin"
+    dest.write_bytes(b"old")
+    app._replace_binary(new, dest, stage)
+    assert dest.read_bytes() == b"new"
+    assert (tmp_path / "bin.old").read_bytes() == b"old"

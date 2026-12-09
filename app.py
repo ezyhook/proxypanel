@@ -193,6 +193,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
     },
 }
 CHECKSUM_FILES = ("checksums.txt", "hashes.txt", "sha256sums.txt", "SHA256SUMS")
+MAX_BINARY_SIZE = 300 * 2**20
 ARCH_MAP = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 
 
@@ -2280,7 +2281,10 @@ def update_available(installed: str | None, latest: str | None) -> bool:
 def _expected_sha(info: dict, sums_text: str | None) -> str | None:
     d = info.get("digest") or ""
     if d.startswith("sha256:"):
-        return d.split(":", 1)[1].lower()
+        digest = d.split(":", 1)[1].lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise RuntimeError("некорректная контрольная сумма sha256 в GitHub API")
+        return digest
     if sums_text:
         for line in sums_text.splitlines():
             parts = line.replace("*", " ").split()
@@ -2291,7 +2295,7 @@ def _expected_sha(info: dict, sums_text: str | None) -> str | None:
     return None
 
 
-def _extract(archive: Path, asset: str, binname: str) -> bytes:
+def _extract(archive: Path, asset: str, binname: str, limit: int = MAX_BINARY_SIZE) -> bytes:
     """Бинарник binname из скачанного файла релиза (имя внутри архива — comp["archive_bin"])."""
     if asset.endswith((".tar.gz", ".tgz", ".tar.xz", ".tar")):
         with tarfile.open(archive) as tf:
@@ -2302,16 +2306,34 @@ def _extract(archive: Path, asset: str, binname: str) -> bytes:
                 m = execs[0] if len(execs) == 1 else None
             if m is None:
                 raise RuntimeError(f"в архиве нет файла {binname}: {[x.name for x in files][:10]}")
+            if m.size > limit:
+                raise RuntimeError("распакованный бинарник превышает допустимый размер")
             f = tf.extractfile(m)
             assert f
-            return f.read()
+            with f:
+                return _read_binary(f, limit)
     if asset.endswith(".zip"):
         with zipfile.ZipFile(archive) as zf:
-            n = next((n for n in zf.namelist() if Path(n).name == binname), None)
-            if n is None:
+            m = next((m for m in zf.infolist() if not m.is_dir() and Path(m.filename).name == binname), None)
+            if m is None:
                 raise RuntimeError(f"в архиве нет файла {binname}")
-            return zf.read(n)
-    return archive.read_bytes()
+            if stat.S_ISLNK(m.external_attr >> 16):
+                raise RuntimeError("бинарник в ZIP не должен быть символической ссылкой")
+            if m.file_size > limit:
+                raise RuntimeError("распакованный бинарник превышает допустимый размер")
+            with zf.open(m) as f:
+                return _read_binary(f, limit)
+    with archive.open("rb") as f:
+        return _read_binary(f, limit)
+
+
+def _read_binary(f, limit: int) -> bytes:
+    data = f.read(limit + 1)
+    if len(data) > limit:
+        raise RuntimeError("бинарник превышает допустимый размер")
+    if not data:
+        raise RuntimeError("пустой бинарник")
+    return data
 
 
 def needed(cfg: dict | None, comp: dict, inst: dict) -> bool:
@@ -2358,7 +2380,7 @@ async def _relink_and_restart(cfg: dict | None, binname: str) -> tuple[list[str]
     return units, warnings
 
 
-async def install_component(name: str) -> dict:
+async def install_component(name: str, require_verified: bool = False) -> dict:
     cfg = try_config() or parse_config("")
     comps = components(cfg)
     if name not in comps:
@@ -2368,11 +2390,12 @@ async def install_component(name: str) -> dict:
         info = await check_component(cfg, name, comp)  # всегда свежие URL и контрольная сумма
         STATE["updates"][name] = info
         BIN_DIR.mkdir(parents=True, exist_ok=True)
-        tmpdir = BIN_DIR / ".pp-tmp"
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        tmpdir.mkdir()
+        tmpdir = Path(tempfile.mkdtemp(prefix=".pp-tmp-", dir=BIN_DIR))
         try:
-            dl = tmpdir / info["asset"]
+            asset = info["asset"]
+            if not isinstance(asset, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", asset):
+                raise RuntimeError("недопустимое имя файла релиза")
+            dl = tmpdir / asset
             sha, size = await gh_download(cfg, info["url"], dl)
             sums = None
             if not (info.get("digest") or "").startswith("sha256:") and info.get("sums_url"):
@@ -2381,19 +2404,18 @@ async def install_component(name: str) -> dict:
             if expected and expected != sha:
                 raise RuntimeError(f"sha256 не совпадает: ожидалось {expected}, получено {sha}")
             verified = bool(expected)
-            data = _extract(dl, info["asset"], comp.get("archive_bin") or comp["bin"])
-            new = BIN_DIR / f".{comp['bin']}.new"
+            if require_verified and not verified:
+                raise RuntimeError("автообновление без контрольной суммы запрещено")
+            data = _extract(dl, asset, comp.get("archive_bin") or comp["bin"])
+            new = tmpdir / comp["bin"]
             new.write_bytes(data)
             new.chmod(0o755)
             rc, out, err = await run(str(new), *comp.get("version_args", ["--version"]), timeout=10)
             got = VER_RE.search(out + "\n" + err)
-            if not got:
-                new.unlink(missing_ok=True)
-                raise RuntimeError(f"новый бинарь не запускается: {(err or out).strip()[:200] or f'код {rc}'}")
+            if rc != 0 or not got:
+                raise RuntimeError(f"новый бинарь не запускается (код {rc}): {(err or out).strip()[:200]}")
             dest = BIN_DIR / comp["bin"]
-            if dest.exists():
-                os.replace(dest, BIN_DIR / f"{comp['bin']}.old")
-            os.replace(new, dest)
+            _replace_binary(new, dest, tmpdir)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
         STATE["installed"][name] = {"version": got[1], "tag": info["tag"], "sha256": sha, "size": size,
@@ -2405,6 +2427,15 @@ async def install_component(name: str) -> dict:
         event("ok", name, f"установлен {got[1]}" + (" (sha256 ✓)" if verified else "") +
               (f", перезапущено: {', '.join(units)}" if units else ""))
         return {"name": name, "version": got[1], "verified": verified, "restarted": units, "warnings": warnings}
+
+
+def _replace_binary(new: Path, dest: Path, tmpdir: Path) -> None:
+    """Сохранить прежний бинарник, не убирая его с рабочего пути до атомарной замены."""
+    if dest.exists():
+        backup = tmpdir / "previous"
+        shutil.copy2(dest, backup)
+        os.replace(backup, dest.with_name(dest.name + ".old"))
+    os.replace(new, dest)
 
 
 async def rollback_component(name: str) -> dict:
@@ -2447,7 +2478,7 @@ async def updates_loop() -> None:
                             if inst.get("managed") and update_available(
                                     inst.get("version"), STATE["updates"].get(name, {}).get("version")):
                                 try:
-                                    await install_component(name)
+                                    await install_component(name, require_verified=True)
                                 except Exception as e:
                                     event("error", name, f"автообновление не удалось: {e}")
                 except Exception as e:
