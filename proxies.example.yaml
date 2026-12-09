@@ -26,8 +26,6 @@
 #       Если port/http_port не указаны здесь, берутся из файла клиента (BindAddress, listen,
 #       inbound). Если указаны и тут, и в файле — главный этот файл, в копии будет подставлен он.
 #   Прочее: socks: false (не SOCKS), requires, env, autostart, restart_sec, description
-#   recovery: {enabled: false, fail_threshold: 3, cooldown: 300, max_restarts: 3, window: 3600}
-#   recovery задаётся внутри конкретного SOCKS-туннеля, по умолчанию выключено
 #
 # WireGuard в native-туннеле: поля sing-box (private_key, peers: public_key, pre_shared_key,
 # allowed_ips, persistent_keepalive_interval). Можно писать и как в wg-quick — PrivateKey,
