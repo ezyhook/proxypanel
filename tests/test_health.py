@@ -26,6 +26,8 @@ def health_setup(app, monkeypatch):
     monkeypatch.setattr(app, "_FORCE_IP", set())
     monkeypatch.setattr(app, "_MANUAL_CHECK", set())
     monkeypatch.setattr(app, "_KICK", None)
+    monkeypatch.setattr(app, "_SUSPEND_OFFSET", None)
+    monkeypatch.setattr(app, "_RESUME_AT", None)
     return cfg, state, calls
 
 
@@ -163,3 +165,58 @@ def test_offline_preserves_existing_down_state(app, health_setup, monkeypatch):
     assert not events
     app.health_transition(cfg, "a", {"ok": True, "rtt_ms": 100}, {})
     assert events == ["recover"]
+
+
+def test_resume_invalidates_health_and_keeps_confirmed_outage(app, health_setup, monkeypatch):
+    cfg, state, calls = health_setup
+    state["since_monotonic"] = time.monotonic() - 20
+    app.HEALTH["a"] = {"ok": True, "rtt_ms": 100, "ip": "192.0.2.1"}
+    app.HEALTH["stopped"] = {"ok": None, "checked_at": time.time()}
+    app.HSTATE["a"] = {"fails": 1, "down": True}
+    monkeypatch.setattr(app, "suspend_offset", lambda: 60.0)
+    app.observe_resume()  # initial sample is not a resume
+    assert app.HEALTH["a"]["ok"] is True
+    monkeypatch.setattr(app, "suspend_offset", lambda: 120.0)
+    app.observe_resume()
+    assert app.HEALTH["a"] == {"ok": None, "resuming": True, "ip": "192.0.2.1"}
+    assert not app.HEALTH["stopped"].get("resuming")
+    assert app.HSTATE["a"] == {"fails": 0, "down": True}
+    assert "a" in app._FORCE_IP
+    assert asyncio.run(app.health_cycle()) == app._RESUME_AT + cfg["health"]["resume_grace"]
+    assert not calls
+
+    monkeypatch.setattr(app, "_RESUME_AT", time.monotonic() - 10)
+    assert asyncio.run(app.health_cycle()) is None
+    assert calls == [1081]
+    assert app.HEALTH["a"]["ok"] is True
+
+
+def test_manual_check_bypasses_resume_grace(app, health_setup, monkeypatch):
+    _, state, calls = health_setup
+    state["since_monotonic"] = time.monotonic() - 20
+    monkeypatch.setattr(app, "_RESUME_AT", time.monotonic())
+    app.kick("a", immediate=True)
+    assert asyncio.run(app.health_cycle()) is None
+    assert calls == [1081]
+
+
+def test_probe_started_before_sleep_is_discarded(app, health_setup, monkeypatch):
+    _, state, _ = health_setup
+    state["since_monotonic"] = time.monotonic() - 20
+    monkeypatch.setattr(app, "suspend_offset", lambda: 0.0)
+
+    async def probe(*args):
+        monkeypatch.setattr(app, "suspend_offset", lambda: 60.0)
+        return {"ok": True, "checked_at": time.time()}
+
+    monkeypatch.setattr(app, "probe", probe)
+    assert asyncio.run(app.health_cycle()) is not None
+    assert "a" not in app.HEALTH
+    assert "a" in app._FORCE_IP
+    assert "a" not in app.HSTATE
+
+
+def test_resume_clock_unavailable(app, health_setup, monkeypatch):
+    monkeypatch.setattr(app, "suspend_offset", lambda: None)
+    app.observe_resume()
+    assert app._RESUME_AT is None

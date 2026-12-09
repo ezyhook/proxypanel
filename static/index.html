@@ -264,6 +264,7 @@ function stateText(u) {
 function healthHtml(h) {
   const dash = '<span class="mute">—</span>';
   if (h?.starting) return ['<span class="mute">подключается…</span>', dash, ""];
+  if (h?.resuming) return ['<span class="mute">после сна…</span>', dash, ""];
   if (h?.offline) return ['<span class="mute" title="Нет маршрута по умолчанию IPv4/IPv6">нет маршрута</span>', dash, ""];
   if (!h || h.ok === null || h.ok === undefined) return [dash, dash, ""];
   let rtt = h.ok ? `<span class="${h.rtt_ms > 1500 ? "warn" : "ok"}">${h.rtt_ms} ms</span>`

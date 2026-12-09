@@ -131,6 +131,7 @@ DEFAULTS: dict[str, Any] = {
         "interval": 30,
         "ip_interval": 300,
         "startup_grace": 10,  # не проверять только что запущенный туннель
+        "resume_grace": 5,  # дать сети восстановиться после сна
         "check_default_route": True,
         "timeout": 8,
         "url": "https://www.gstatic.com/generate_204",
@@ -733,6 +734,7 @@ def _validate_settings(cfg: dict) -> None:
     num("health.ip_interval", 10, 86400 * 7)
     num("health.timeout", 1, 120)
     num("health.startup_grace", 0, 300)
+    num("health.resume_grace", 0, 300)
     if not isinstance(cfg["health"].get("check_default_route"), bool):
         raise ConfigError("health.check_default_route: ожидается true или false")
     num("notify.fail_threshold", 1, 100, integer=True)
@@ -1754,6 +1756,8 @@ _FORCE_IP: set[str] = set()
 _MANUAL_CHECK: set[str] = set()
 _KICK: asyncio.Event | None = None
 IP_FIELDS = ("ip", "country", "city", "org")
+_SUSPEND_OFFSET: float | None = None
+_RESUME_AT: float | None = None
 
 
 def kick(*names: str, immediate: bool = False) -> None:
@@ -1762,6 +1766,41 @@ def kick(*names: str, immediate: bool = False) -> None:
         _MANUAL_CHECK.update(names)
     if _KICK is not None:
         _KICK.set()
+
+
+def suspend_offset() -> float | None:
+    """Разница часов Linux: BOOTTIME включает сон, MONOTONIC — нет."""
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+    except (AttributeError, OSError):
+        return None
+
+
+def observe_resume() -> None:
+    global _SUSPEND_OFFSET, _RESUME_AT
+    offset = suspend_offset()
+    if offset is None:
+        return
+    previous = _SUSPEND_OFFSET
+    _SUSPEND_OFFSET = offset
+    if previous is None or offset - previous < 1:
+        return
+    _RESUME_AT = time.monotonic()
+    # Не показываем старый RTT и не переносим счётчик ошибок через сон.
+    for name, result in HEALTH.items():
+        if result.get("ok") is not None or any(result.get(k) for k in ("starting", "offline", "resuming")):
+            cached = {k: result[k] for k in (*IP_FIELDS, "ip_at") if k in result}
+            HEALTH[name] = {**cached, "ok": None, "resuming": True}
+            _FORCE_IP.add(name)
+    for state in HSTATE.values():
+        state["fails"] = 0  # уже объявленную аварию не считаем устранённой до успешной проверки
+    kick()
+
+
+async def resume_watch() -> None:
+    while True:
+        observe_resume()
+        await asyncio.sleep(2)
 
 
 async def probe(port: int, h: dict, with_ip: bool, http_port: int | None = None) -> dict:
@@ -1855,7 +1894,9 @@ def health_transition(cfg: dict, n: str, r: dict, prev: dict) -> None:
 
 
 async def health_cycle() -> float | None:
-    """Проверить готовые туннели; вернуть ближайший конец периода запуска (monotonic)."""
+    """Проверить готовые туннели; вернуть ближайший срок повторной проверки (monotonic)."""
+    observe_resume()
+    generation = _RESUME_AT
     cfg = load_config()
     h = cfg["health"]
     targets: dict[str, tuple[str, int]] = {}  # name -> (unit, SOCKS-порт)
@@ -1888,6 +1929,13 @@ async def health_cycle() -> float | None:
                 HSTATE.pop(n, None)
                 next_ready = ready if next_ready is None else min(next_ready, ready)
                 continue
+        if generation is not None and n not in manual and mono_now < generation + h["resume_grace"]:
+            ready = generation + h["resume_grace"]
+            prev = HEALTH.get(n, {})
+            cached = {k: prev[k] for k in (*IP_FIELDS, "ip_at") if k in prev}
+            HEALTH[n] = {**cached, "ok": None, "resuming": True}
+            next_ready = ready if next_ready is None else min(next_ready, ready)
+            continue
         prev = HEALTH.get(n, {})
         need_ip = n in _FORCE_IP or "ip" not in prev or now - prev.get("ip_at", 0) >= h["ip_interval"]
         jobs[n] = (probe(port, h, need_ip, http_ports.get(n)), need_ip)
@@ -1897,6 +1945,12 @@ async def health_cycle() -> float | None:
     no_route = False
     if h["check_default_route"] and any(r.get("ok") is False for r in results):
         no_route = await has_default_route() is False
+    observe_resume()
+    if generation != _RESUME_AT:
+        # Запрос начат до сна: не публикуем его результат и не считаем ошибку.
+        _FORCE_IP.update(jobs)
+        _MANUAL_CHECK.update(manual.intersection(jobs))
+        return time.monotonic()
     for (n, (_, need_ip)), r in zip(jobs.items(), results, strict=True):
         if no_route and r.get("ok") is False and r.get("http_ok") is not True:
             r.update(ok=None, offline=True)
@@ -2398,7 +2452,7 @@ async def updates_loop() -> None:
 async def lifespan(_: FastAPI):
     load_state()
     NOTIFY_STATE["available"] = shutil.which("notify-send") is not None
-    tasks = [asyncio.create_task(f()) for f in (health_loop, monitor_loop, updates_loop)]
+    tasks = [asyncio.create_task(f()) for f in (health_loop, resume_watch, monitor_loop, updates_loop)]
     event("info", "панель", "запущена")
     yield
     for t in tasks:
@@ -2462,6 +2516,7 @@ def _known(cfg: dict, name: str, for_logs: bool = False) -> str:
 
 @app.get("/api/state")
 async def state():
+    observe_resume()
     base = {"events": list(EVENTS)[:80], "notify": NOTIFY_STATE, "paths": {
         "main": str(MAIN), "bin": str(BIN_DIR), "conf": str(CONF_DIR)}}
     try:
