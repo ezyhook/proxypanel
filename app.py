@@ -1282,9 +1282,9 @@ async def desktop_notify(kind: str, key: str, title: str, body: str, urgency: st
     now = time.monotonic()
     if not force and key in _NOTIFY_PENDING:
         return False
-    if not force and kind not in ("recover", "update") and key in NOTIFY_LAST:
-        if now - NOTIFY_LAST[key] < n["cooldown"]:
-            return False
+    if (not force and kind not in ("recover", "update") and key in NOTIFY_LAST
+            and now - NOTIFY_LAST[key] < n["cooldown"]):
+        return False
     exe = shutil.which("notify-send")
     NOTIFY_STATE["available"] = exe is not None
     if not exe:
