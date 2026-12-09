@@ -1001,10 +1001,11 @@ def render_obfs_conf(name: str, t: dict) -> str:
 def _script(body: str, env: dict | None = None) -> str:
     envs = "".join(f"export {k}={shlex.quote(str(v))}\n" for k, v in (env or {}).items())
     body = body if "\n" in body else f"exec {body}"
+    bin_dir = str(BIN_DIR).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
     return (
         "#!/usr/bin/env bash\n"
         "# Сгенерировано ProxyPanel — правьте proxies.yaml, а не этот файл.\n"
-        f'export PATH="{BIN_DIR}:$HOME/.local/bin:$HOME/bin:/usr/local/sbin:/usr/local/bin:$PATH"\n'
+        f'export PATH="{bin_dir}:$HOME/.local/bin:$HOME/bin:/usr/local/sbin:/usr/local/bin:$PATH"\n'
         f"{envs}{body}\n"
     )
 
@@ -1024,10 +1025,34 @@ def render_script(name: str, t: dict, cfg: dict) -> str:
     return _script(tunnel_cmd(name, t, cfg), t["env"])
 
 
-def sd_quote(path: Path | str) -> str:
-    """Путь для ExecStart=/WorkingDirectory= systemd: в кавычках, если есть пробелы."""
+def _sd_path(path: Path | str) -> str:
     p = str(path)
-    return f'"{p}"' if re.search(r'[\s"\\]', p) else p
+    if any(ord(c) < 32 or ord(c) == 127 for c in p):
+        raise ConfigError("путь для systemd содержит управляющие символы")
+    return p.replace("%", "%%")
+
+
+def sd_quote(path: Path | str) -> str:
+    """Аргумент ExecStart: экранирование кавычек, обратных косых и спецификаторов."""
+    p = _sd_path(path)
+    if re.search(r"""[\s"'\\]""", p):
+        escaped = p.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return p
+
+
+def sd_exec(*args: Path | str) -> str:
+    # ':' отключает подстановку переменных окружения, если путь содержит '$'.
+    prefix = ":" if any("$" in str(arg) for arg in args) else ""
+    return prefix + " ".join(sd_quote(arg) for arg in args)
+
+
+def sd_workdir(path: Path | str) -> str:
+    # WorkingDirectory разбирается как целый путь, а не список аргументов ExecStart.
+    p = _sd_path(path)
+    if not p.startswith("/") or p.endswith("\\") or p != p.rstrip():
+        raise ConfigError("WorkingDirectory: неподдерживаемый путь")
+    return p
 
 
 def _unit_text(desc: str, script: Path, deps: list[str], restart_sec: int = 3,
@@ -1043,9 +1068,9 @@ def _unit_text(desc: str, script: Path, deps: list[str], restart_sec: int = 3,
         lines += [f"BindsTo={bound_to}", f"After={bound_to}"]
     if part_of:
         lines.append(f"PartOf={part_of}")
-    lines += ["", "[Service]", "Type=simple", f"ExecStart={sd_quote(script)}",
+    lines += ["", "[Service]", "Type=simple", f"ExecStart={sd_exec(script)}",
               # относительные пути в cmd и конфигах клиентов считаются от каталога конфигов
-              f"WorkingDirectory={sd_quote(CONF_DIR)}",
+              f"WorkingDirectory={sd_workdir(CONF_DIR)}",
               "Restart=always", f"RestartSec={restart_sec}"]
     # Backoff имеет смысл только при положительной начальной задержке меньше максимальной.
     if 0 < restart_sec < 60:
@@ -1095,7 +1120,7 @@ def render_obfs_unit(name: str) -> str:
 def render_singbox_unit(binary: str) -> str:
     return (
         "[Unit]\nDescription=ProxyPanel: sing-box combiner\nStartLimitIntervalSec=0\n\n"
-        f"[Service]\nType=simple\nExecStart={sd_quote(binary)} run -c {sd_quote(SINGBOX_JSON)}\n"
+        f"[Service]\nType=simple\nExecStart={sd_exec(binary, 'run', '-c', SINGBOX_JSON)}\n"
         "Restart=always\nRestartSec=3\nRestartSteps=6\nRestartMaxDelaySec=60\n\n[Install]\nWantedBy=default.target\n"
     )
 

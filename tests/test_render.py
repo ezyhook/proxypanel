@@ -1,5 +1,8 @@
 """Генерация units, конфигов клиентов, sing-box и ярлыков."""
 import json
+from pathlib import Path
+
+import pytest
 
 from conftest import PRIV, PUB
 
@@ -34,6 +37,25 @@ def test_restart_backoff_boundaries(app):
 def test_sd_quote(app):
     assert app.sd_quote("/a/b.sh") == "/a/b.sh"
     assert app.sd_quote("/my dir/b.sh") == '"/my dir/b.sh"'
+
+
+def test_systemd_path_escaping(app, monkeypatch):
+    assert app.sd_quote('/a b/"x"\\y%h') == '"/a b/\\"x\\"\\\\y%%h"'
+    assert app.sd_workdir("/a b/100%") == "/a b/100%%"
+    assert app.sd_exec("/bin/app", "/a/$HOME") == ":/bin/app /a/$HOME"
+    monkeypatch.setattr(app, "CONF_DIR", Path("/a b/100%"))
+    text = app._unit_text("test", Path("/a b/client.sh"), [])
+    assert 'ExecStart="/a b/client.sh"\n' in text
+    assert "WorkingDirectory=/a b/100%%\n" in text
+    with pytest.raises(app.ConfigError):
+        app.sd_quote("/a\nb")
+    with pytest.raises(app.ConfigError):
+        app.sd_workdir("/a\\")
+
+
+def test_script_escapes_bin_path(app, monkeypatch):
+    monkeypatch.setattr(app, "BIN_DIR", Path('/a $HOME/"b"'))
+    assert 'export PATH="/a \\$HOME/\\"b\\":$HOME/' in app._script("true")
 
 
 def test_ssh_via_proxycommand(app):
