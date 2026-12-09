@@ -119,6 +119,13 @@ fi
 
 systemctl --user restart pp-panel.service
 
+echo "==> Проверяю готовность HTTP API панели"
+PANEL_PID=$(systemctl --user show pp-panel.service -p MainPID --value)
+if ! PANEL_URL=$("$PY" "$APP_DIR/app.py" wait-ready "$PANEL_PID"); then
+  echo "!! Панель не готова. Проверьте: journalctl --user -u pp-panel.service -n 50 --no-pager" >&2
+  exit 1
+fi
+
 # старое приложение больше не нужно
 if [[ -d "$OLD_APP" && "$OLD_APP" != "$APP_DIR" ]]; then
   rm -rf "$OLD_APP"
@@ -142,4 +149,4 @@ if [[ $FRESH == 1 ]]; then
 EOF
 fi
 echo
-echo "Панель: http://127.0.0.1:8800"
+echo "Панель: $PANEL_URL"

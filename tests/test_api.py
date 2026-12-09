@@ -21,6 +21,16 @@ def client(app, conf_dir, monkeypatch):
     return TestClient(app.app, base_url="http://127.0.0.1:8800")  # без with — фоновые циклы не стартуют
 
 
+def test_ready_endpoint(client):
+    import os
+
+    assert client.get("/api/ready").status_code == 403
+    r = client.get("/api/ready", headers=H)
+    assert r.status_code == 200
+    assert r.json() == {"ok": True, "pid": os.getpid()}
+    assert r.headers["Cache-Control"] == "no-store"
+
+
 def test_guard_host_and_header(client):
     assert client.get("/api/state").status_code == 403  # без X-PP (CSRF)
     assert client.get("/api/state", headers={**H, "Host": "evil.example"}).status_code == 403  # DNS rebinding

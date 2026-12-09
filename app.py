@@ -24,6 +24,7 @@
 CLI:
   app.py                    веб-панель
   app.py apply              сгенерировать units и конфиг sing-box, применить
+  app.py wait-ready PID     дождаться HTTP API запущенного процесса панели
   app.py check              проверить обновления бинарников
   app.py install NAME...    установить/обновить (all — все, missing — только отсутствующие)
   app.py rollback NAME      вернуть предыдущую версию
@@ -2650,6 +2651,11 @@ async def index():
     return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/ready")
+async def ready():
+    return {"ok": True, "pid": os.getpid()}
+
+
 @app.get("/logo.svg")
 async def logo():
     return FileResponse(STATIC_DIR / "logo.svg", media_type="image/svg+xml",
@@ -2990,6 +2996,42 @@ async def _cli_check() -> int:
     return 0
 
 
+def panel_settings() -> dict:
+    try:
+        return load_config()["panel"]
+    except ConfigError as e:
+        print(f"Внимание: {e}. Панель стартует с настройками по умолчанию.", file=sys.stderr)
+        return DEFAULTS["panel"]
+
+
+def panel_url(panel: dict) -> str:
+    host = panel["listen"]
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{panel['port']}"
+
+
+async def wait_panel_ready(url: str, pid: int, timeout: float = 30) -> None:
+    if pid <= 0:
+        raise RuntimeError("systemd не сообщил PID панели")
+
+    async def poll():
+        async with httpx.AsyncClient(timeout=1, trust_env=False) as client:
+            while True:
+                try:
+                    response = await client.get(url + "/api/ready", headers={"X-PP": "1"})
+                    if response.status_code == 200 and response.json() == {"ok": True, "pid": pid}:
+                        return
+                except (httpx.HTTPError, ValueError):
+                    pass
+                await asyncio.sleep(0.25)
+
+    try:
+        await asyncio.wait_for(poll(), timeout)
+    except asyncio.TimeoutError:
+        raise RuntimeError(f"панель PID {pid} не ответила на {url}/api/ready за {timeout:g} с") from None
+
+
 def main() -> None:
     global CLI_MODE
     args = sys.argv[1:]
@@ -3002,6 +3044,10 @@ def main() -> None:
         try:
             if cmd == "apply":
                 print(json.dumps(asyncio.run(apply_config()), ensure_ascii=False, indent=2))
+            elif cmd == "wait-ready" and len(args) == 2:
+                url = panel_url(panel_settings())
+                asyncio.run(wait_panel_ready(url, int(args[1])))
+                print(url)
             elif cmd == "check":
                 sys.exit(asyncio.run(_cli_check()))
             elif cmd == "install" and len(args) > 1:
@@ -3018,11 +3064,7 @@ def main() -> None:
         except RuntimeError as e:
             sys.exit(f"Ошибка: {e}")
         return
-    try:
-        panel = load_config()["panel"]
-    except ConfigError as e:
-        print(f"Внимание: {e}. Панель стартует с настройками по умолчанию.", file=sys.stderr)
-        panel = DEFAULTS["panel"]
+    panel = panel_settings()
     import uvicorn
     uvicorn.run(app, host=panel["listen"], port=int(panel["port"]), log_level="warning")
 
