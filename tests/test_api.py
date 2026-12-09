@@ -29,6 +29,40 @@ def test_guard_host_and_header(client):
     assert client.get("/api/state", headers={**H, "Host": "localhost:8800"}).status_code == 200
 
 
+@pytest.mark.parametrize("host", [
+    "localhost:0", "localhost:65536", "127.0.0.1:abc", "localhost:8800:80",
+    "[::1]suffix", "[::1]:8800/abc", "localhost.",
+])
+def test_guard_rejects_malformed_host(client, host):
+    assert client.get("/api/state", headers={**H, "Host": host}).status_code == 403
+
+
+@pytest.mark.parametrize("origin", [
+    "http://evil.example", "http://127.0.0.1:8801", "http://localhost:8800",
+    "https://127.0.0.1:8800", "null", "http://127.0.0.1:8800/path",
+])
+def test_guard_rejects_cross_origin(client, origin):
+    assert client.get("/api/state", headers={**H, "Origin": origin}).status_code == 403
+
+
+def test_same_origin_and_no_cache(client):
+    r = client.get("/api/config", headers={**H, "Origin": "http://127.0.0.1:8800"})
+    assert r.status_code == 200
+    assert r.headers["Cache-Control"] == "no-store"
+
+
+@pytest.mark.parametrize("origin,host,scheme,expected", [
+    ("http://localhost", "localhost:80", "http", True),
+    ("https://localhost:443", "localhost", "https", True),
+    ("http://[::1]:8800", "[::1]:8800", "ws", True),
+    ("http://localhost:8801", "localhost:8800", "ws", False),
+    ("http://localhost:8800", "localhost:8800", "wss", False),
+    (None, "localhost:8800", "http", True),
+])
+def test_origin_authority(app, origin, host, scheme, expected):
+    assert app._origin_ok(origin, host, scheme) is expected
+
+
 def test_put_config_validates_and_force(client, app):
     r = client.put("/api/config", headers=H, json={"text": "tunnels: [\n"})
     assert r.status_code == 400 and "YAML" in r.json()["detail"]
@@ -59,10 +93,11 @@ def test_unknown_unit_and_action(client):
     assert client.post("/api/units/x/explode", headers=H).status_code == 400
 
 
-def test_websocket_rejects_foreign_origin(client):
+@pytest.mark.parametrize("origin", ["http://evil.example", "http://127.0.0.1:8801", "null"])
+def test_websocket_rejects_foreign_origin(client, origin):
     from starlette.websockets import WebSocketDisconnect
     with pytest.raises(WebSocketDisconnect), \
-            client.websocket_connect("/api/logs/panel/ws", headers={"Origin": "http://evil.example"}) as ws:
+            client.websocket_connect("/api/logs/panel/ws", headers={"Origin": origin}) as ws:
         ws.receive_text()
 
 

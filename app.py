@@ -52,7 +52,7 @@ import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 import yaml
@@ -2465,19 +2465,40 @@ ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 
 
 def _host_ok(host_header: str) -> bool:
-    h = host_header.strip().lower()
-    h = h[: h.index("]") + 1] if h.startswith("[") and "]" in h else h.split(":")[0]
-    return h in ALLOWED_HOSTS
+    match = re.fullmatch(r"(localhost|127[.]0[.]0[.]1|\[::1\])(?::([0-9]{1,5}))?", host_header.lower())
+    return bool(match and match[1] in ALLOWED_HOSTS and (match[2] is None or 1 <= int(match[2]) <= 65535))
+
+
+def _origin_ok(origin: str | None, host: str, scheme: str) -> bool:
+    # Клиенты CLI могут не отправлять Origin; браузерный Origin должен быть точно same-origin.
+    if origin is None:
+        return True
+    scheme = {"ws": "http", "wss": "https"}.get(scheme, scheme)
+    match = re.fullmatch(r"(https?)://(.+)", origin)
+    if not match or match[1] != scheme or not _host_ok(match[2]) or not _host_ok(host):
+        return False
+    source = urlsplit(origin)
+    target = urlsplit(f"{scheme}://{host}")
+    default_port = 443 if scheme == "https" else 80
+    return (source.hostname, source.port or default_port) == (target.hostname, target.port or default_port)
 
 
 @app.middleware("http")
 async def guard(request: Request, call_next):
     # Защита от DNS rebinding (Host) и CSRF (кастомный заголовок не отправить с чужого сайта без CORS).
-    if not _host_ok(request.headers.get("host", "")):
+    host = request.headers.get("host", "")
+    if not _host_ok(host):
         return PlainTextResponse("forbidden host", status_code=403)
-    if request.url.path.startswith("/api/") and request.headers.get("x-pp") != "1":
-        return PlainTextResponse("missing X-PP header", status_code=403)
-    return await call_next(request)
+    is_api = request.url.path.startswith("/api/")
+    if is_api:
+        if not _origin_ok(request.headers.get("origin"), host, request.url.scheme):
+            return PlainTextResponse("forbidden origin", status_code=403)
+        if request.headers.get("x-pp") != "1":
+            return PlainTextResponse("missing X-PP header", status_code=403)
+    response = await call_next(request)
+    if is_api:
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.exception_handler(ConfigError)
@@ -2665,8 +2686,8 @@ async def logs(name: str, lines: int = 300):
 
 @app.websocket("/api/logs/{name}/ws")
 async def logs_ws(ws: WebSocket, name: str):
-    origin = ws.headers.get("origin", "")
-    if not _host_ok(ws.headers.get("host", "")) or (origin and not _host_ok(origin.split("://", 1)[-1])):
+    host = ws.headers.get("host", "")
+    if not _host_ok(host) or not _origin_ok(ws.headers.get("origin"), host, ws.url.scheme):
         await ws.close(code=1008)
         return
     try:
