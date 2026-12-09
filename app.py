@@ -44,6 +44,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -52,10 +53,12 @@ import tempfile
 import time
 import zipfile
 from contextlib import asynccontextmanager, suppress
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+import certifi
 import httpx
 import yaml
 from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -1894,11 +1897,24 @@ async def probe(port: int, h: dict, with_ip: bool, http_port: int | None = None)
                 "error": f"таймаут {limit:.0f} с: туннель принял соединение, но не отвечает"}
 
 
+@lru_cache(maxsize=1)
+def _load_probe_tls(cafile: str, signature: tuple[int, ...]) -> ssl.SSLContext:
+    # signature входит в ключ кэша: новая версия CA-файла создаст новый контекст.
+    return ssl.create_default_context(cafile=cafile)
+
+
+def probe_tls_context() -> ssl.SSLContext:
+    # HTTPX с trust_env=False по умолчанию использует именно certifi.
+    cafile = certifi.where()
+    st = os.stat(cafile)
+    return _load_probe_tls(cafile, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+
+
 async def _probe(port: int, h: dict, with_ip: bool, http_port: int | None = None) -> dict:
     r: dict[str, Any] = {"checked_at": time.time()}
     try:
         async with httpx.AsyncClient(proxy=f"socks5h://127.0.0.1:{port}", timeout=h["timeout"],
-                                     trust_env=False) as c:
+                                     trust_env=False, verify=probe_tls_context()) as c:
             t0 = time.perf_counter()
             resp = await c.get(h["url"])
             r["rtt_ms"] = round((time.perf_counter() - t0) * 1000)
@@ -1916,7 +1932,7 @@ async def _probe(port: int, h: dict, with_ip: bool, http_port: int | None = None
     if http_port:  # отдельный HTTP-вход (мост / [http] wireproxy / http hysteria)
         try:
             async with httpx.AsyncClient(proxy=f"http://127.0.0.1:{http_port}", timeout=h["timeout"],
-                                         trust_env=False) as c:
+                                         trust_env=False, verify=probe_tls_context()) as c:
                 r["http_ok"] = (await c.get(h["url"])).status_code < 400
         except Exception as e:
             r.update(http_ok=False, http_error=f"{type(e).__name__}: {e}"[:200])
@@ -2139,7 +2155,7 @@ async def monitor_loop() -> None:
 async def clash(method: str, path: str, timeout: float = 5, **kw: Any) -> Any:
     cfg = load_config()
     url = f"http://127.0.0.1:{cfg['singbox']['clash_api_port']}{path}"
-    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
+    async with httpx.AsyncClient(timeout=timeout, trust_env=False, verify=probe_tls_context()) as c:
         r = await c.request(method, url, headers={"Authorization": f"Bearer {clash_secret(cfg)}"}, **kw)
         r.raise_for_status()
         return r.json() if r.content else None
