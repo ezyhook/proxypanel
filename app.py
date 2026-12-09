@@ -75,6 +75,7 @@ RUN_DIR = CONF_DIR / "run"
 SECRET_FILE = CONF_DIR / ".clash_secret"
 SINGBOX_JSON = CONF_DIR / "singbox.json"
 STATE_FILE = CONF_DIR / "state.json"
+APPLY_PENDING_FILE = CONF_DIR / ".apply-pending.json"
 UNIT_DIR = Path(os.environ.get("PP_UNIT_DIR", HOME / ".config/systemd/user"))
 APPS_DIR = Path(os.environ.get("PP_APPS_DIR", HOME / ".local/share/applications"))
 ENV_DIR = RUN_DIR / "env"            # для pp-run: порты каждого туннеля
@@ -1676,6 +1677,35 @@ def conf_hash() -> str | None:
         return None
 
 
+def pending_apply() -> bool:
+    return APPLY_PENDING_FILE.exists() or conf_hash() != STATE.get("applied_hash")
+
+
+def load_pending_units() -> dict[str, list[bool]]:
+    try:
+        data = json.loads(APPLY_PENDING_FILE.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"не удалось прочитать состояние apply: {e}") from None
+    if not isinstance(data, dict) or any(
+        not isinstance(v, list) or len(v) != 2 or any(type(flag) is not bool for flag in v)
+        for v in data.values()
+    ):
+        raise RuntimeError("некорректное состояние незавершённого apply")
+    return data
+
+
+def save_pending_units(pending: dict[str, list[bool]]) -> None:
+    write_if_changed(APPLY_PENDING_FILE, json.dumps(pending, ensure_ascii=False), 0o600)
+
+
+async def apply_sctl(*args: str) -> None:
+    rc, out, err = await sctl(*args)
+    if rc:
+        raise RuntimeError(f"systemctl {' '.join(args)}: {(err or out).strip() or f'код {rc}'}")
+
+
 APPLY_LOCK = asyncio.Lock()
 
 
@@ -1692,6 +1722,7 @@ async def _apply_config() -> dict:
     report: dict[str, list] = {"created": [], "restarted": [], "removed": [], "warnings": list(cfg["_warnings"]),
                                "blocked": []}
     wanted: dict[str, tuple[bool, bool, bool]] = {}  # unit -> (new, changed, autostart)
+    pending = load_pending_units()
     binary = singbox_bin(cfg)
     st_before = await units_status(list(all_units(cfg)))
     problems = preflight(cfg, st_before)
@@ -1719,10 +1750,12 @@ async def _apply_config() -> dict:
         await _singbox_check(binary, combiner, "комбинатор")
 
     keep: set[Path] = set()  # что записали в run/ при этом apply
+    staged: dict[Path, tuple[str, int | None]] = {}
 
     def put(path: Path, content: str, mode: int | None = None) -> bool:
         keep.add(path)
-        return write_if_changed(path, content, mode)
+        staged[path] = (content, mode)
+        return path.is_symlink() or not path.is_file() or path.read_bytes() != content.encode()
 
     for name, t in cfg["tunnels"].items():
         changed = False
@@ -1763,6 +1796,20 @@ async def _apply_config() -> dict:
         c2 = put(upath, render_singbox_unit(binary or str(BIN_DIR / "sing-box")))
         wanted[SINGBOX_UNIT] = (new, c1 or c2, True)
 
+    # Записываем план до изменения файлов, чтобы повторный apply не потерял нужные действия.
+    for unit, (new, changed, autostart) in wanted.items():
+        old_new, old_changed = pending.get(unit, [False, False])
+        wanted[unit] = (new or old_new, changed or old_changed, autostart)
+    pending = {unit: [new, changed] for unit, (new, changed, _) in wanted.items() if new or changed}
+    save_pending_units(pending)
+    for path, (content, mode) in staged.items():
+        write_if_changed(path, content, mode)
+
+    def finished(unit: str) -> None:
+        if unit in pending:
+            del pending[unit]
+            save_pending_units(pending)
+
     # конфиги AmneziaWG проверяем самим клиентом: с ошибкой туннель не перезапускаем (старый процесс живёт)
     for name, t in cfg["tunnels"].items():
         if client_kind(t) != "amneziawg" or "_config_src" not in t or unit_of(name) in blocked_units:
@@ -1778,7 +1825,7 @@ async def _apply_config() -> dict:
             if p.name in wanted or p.name == PANEL_UNIT:
                 continue
             touch(p.name)
-            await sctl("disable", "--now", p.name)
+            await apply_sctl("disable", "--now", p.name)
             p.unlink(missing_ok=True)
             report["removed"].append(p.stem)
 
@@ -1790,9 +1837,7 @@ async def _apply_config() -> dict:
 
     write_run_helpers(cfg, report)
 
-    rc, _, err = await sctl("daemon-reload")
-    if rc != 0:
-        report["warnings"].append(f"daemon-reload: {err.strip()}")
+    await apply_sctl("daemon-reload")
 
     touch(*wanted)
     # обёртки — первыми: туннель после рестарта сразу найдёт обфускатор
@@ -1804,7 +1849,7 @@ async def _apply_config() -> dict:
             # заведомо не запустится: не плодим цикл падений; если уже крутится в рестартах — останавливаем
             looping = (st_before.get(unit) or {}).get("active") in ("activating", "failed")
             if looping:
-                await sctl("stop", unit)
+                await apply_sctl("stop", unit)
             short = unit.removeprefix(PREFIX).removesuffix(".service")
             if (looping or (new and autostart)) and short not in report["blocked"]:
                 report["warnings"].append(blocked_units[unit])
@@ -1812,21 +1857,22 @@ async def _apply_config() -> dict:
             if new:
                 report["created"].append(unit)
                 if autostart:  # после исправления проблемы туннель поднимется сам при загрузке
-                    await sctl("enable", unit)
+                    await apply_sctl("enable", unit)
+            finished(unit)
             continue
         if new:
             report["created"].append(unit)
             if autostart:
-                rc, _, err = await sctl("enable", "--now", unit)
-                if rc != 0:
-                    report["warnings"].append(f"{unit}: {err.strip()}")
+                await apply_sctl("enable", "--now", unit)
         elif changed:
-            await sctl("try-restart", unit)
+            await apply_sctl("try-restart", unit)
             report["restarted"].append(unit)
+        finished(unit)
     kick(*cfg["tunnels"], ENTRY)
     load_state()  # в CLI состояние ещё не загружено — не затираем installed/updates
     STATE["applied_hash"] = applied
     save_state()
+    APPLY_PENDING_FILE.unlink(missing_ok=True)
     if report["created"] or report["restarted"] or report["removed"]:
         event("info", "конфиг", "применён: " + ", ".join(
             f"{k} {len(v)}" for k, v in report.items() if v and k != "warnings"))
@@ -2739,7 +2785,7 @@ async def state():
     return {
         **base,
         "config_error": None,
-        "pending_apply": conf_hash() != STATE.get("applied_hash"),
+        "pending_apply": pending_apply(),
         "warnings": cfg["_warnings"],
         "systemd_ok": bool(st),  # systemctl show отвечает и для несуществующих unit — пусто только без systemd
         "singbox": {
@@ -2895,7 +2941,7 @@ async def put_config(body: dict = Body(...)):
         event("info", "конфиг", "сохранён" + (" с ошибкой: " + error.splitlines()[0][:120] if error else ""))
     return {"ok": True, "changed": changed, "error": error, "warnings": warnings,
             "path": str(CONF_FILE), "saved_at": time.time(),
-            "pending_apply": conf_hash() != STATE.get("applied_hash")}
+            "pending_apply": pending_apply()}
 
 
 @app.post("/api/apply")
