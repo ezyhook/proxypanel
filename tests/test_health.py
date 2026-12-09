@@ -89,3 +89,77 @@ def test_units_status_reads_monotonic_timestamp(app, monkeypatch):
     monkeypatch.setattr(app, "sctl", sctl)
     result = asyncio.run(app.units_status(["pp-a.service"]))
     assert result["pp-a.service"]["since_monotonic"] == 12.5
+
+
+@pytest.mark.parametrize("v4,v6,expected", [
+    ("[]", "[]", False),
+    ('[{"dst":"default","dev":"eth0"}]', "[]", True),
+    ("[]", '[{"dst":"default","dev":"eth0"}]', True),
+    ('[{"dst":"default","type":"blackhole"}]', "[]", False),
+    (None, "[]", None),
+    ("bad JSON", "[]", None),
+    (None, '[{"dst":"default"}]', True),
+])
+def test_has_default_route(app, monkeypatch, v4, v6, expected):
+    async def run(*args, **kwargs):
+        data = v4 if "-4" in args else v6
+        return (1, "", "error") if data is None else (0, data, "")
+
+    monkeypatch.setattr(app, "run", run)
+    assert asyncio.run(app.has_default_route()) is expected
+
+
+@pytest.mark.parametrize("route,enabled,http_ok,offline", [
+    (False, True, None, True),
+    (False, True, True, False),
+    (True, True, None, False),
+    (None, True, None, False),
+    (False, False, None, False),
+])
+def test_failed_probe_route_classification(app, health_setup, monkeypatch, route, enabled, http_ok, offline):
+    cfg, state, _ = health_setup
+    cfg["health"]["check_default_route"] = enabled
+    state["since_monotonic"] = time.monotonic() - 20
+    cfg["notify"]["fail_threshold"] = 1
+    events = []
+
+    async def probe(*args):
+        return {"ok": False, "checked_at": time.time(), "error": "timeout", "http_ok": http_ok}
+
+    async def has_route():
+        return route
+
+    monkeypatch.setattr(app, "probe", probe)
+    monkeypatch.setattr(app, "has_default_route", has_route)
+    monkeypatch.setattr(app, "event", lambda *a, **kw: events.append(kw.get("kind")))
+    asyncio.run(app.health_cycle())
+    h = app.HEALTH["a"]
+    assert bool(h.get("offline")) is offline
+    assert h["ok"] is (None if offline else False)
+    assert h["error"] == "timeout"
+    assert events == ([] if offline else ["down"])
+
+
+def test_success_does_not_query_default_route(app, health_setup, monkeypatch):
+    _, state, calls = health_setup
+    state["since_monotonic"] = time.monotonic() - 20
+
+    async def has_route():
+        pytest.fail("No route lookup is needed for a successful probe")
+
+    monkeypatch.setattr(app, "has_default_route", has_route)
+    asyncio.run(app.health_cycle())
+    assert calls == [1081]
+    assert app.HEALTH["a"]["ok"] is True
+
+
+def test_offline_preserves_existing_down_state(app, health_setup, monkeypatch):
+    cfg, _, _ = health_setup
+    events = []
+    monkeypatch.setattr(app, "event", lambda *a, **kw: events.append(kw.get("kind")))
+    app.HSTATE["a"] = {"fails": 3, "down": True}
+    app.health_transition(cfg, "a", {"ok": None, "offline": True}, {})
+    assert app.HSTATE["a"] == {"fails": 0, "down": True}
+    assert not events
+    app.health_transition(cfg, "a", {"ok": True, "rtt_ms": 100}, {})
+    assert events == ["recover"]

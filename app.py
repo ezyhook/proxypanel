@@ -131,6 +131,7 @@ DEFAULTS: dict[str, Any] = {
         "interval": 30,
         "ip_interval": 300,
         "startup_grace": 10,  # не проверять только что запущенный туннель
+        "check_default_route": True,
         "timeout": 8,
         "url": "https://www.gstatic.com/generate_204",
         "ip_url": "https://ipinfo.io/json",
@@ -732,6 +733,8 @@ def _validate_settings(cfg: dict) -> None:
     num("health.ip_interval", 10, 86400 * 7)
     num("health.timeout", 1, 120)
     num("health.startup_grace", 0, 300)
+    if not isinstance(cfg["health"].get("check_default_route"), bool):
+        raise ConfigError("health.check_default_route: ожидается true или false")
     num("notify.fail_threshold", 1, 100, integer=True)
     num("notify.cooldown", 0, 86400 * 7)
     num("updates.check_interval_h", 0.1, 24 * 30)
@@ -1756,6 +1759,28 @@ async def _probe(port: int, h: dict, with_ip: bool, http_port: int | None = None
     return r
 
 
+async def has_default_route() -> bool | None:
+    """Есть ли unicast default route IPv4/IPv6; None — не удалось определить."""
+    async def family(flag: str) -> bool | None:
+        rc, out, _ = await run("ip", "-j", flag, "route", "show", "table", "all", "default", timeout=2)
+        if rc:
+            return None
+        try:
+            routes = json.loads(out)
+        except ValueError:
+            return None
+        if not isinstance(routes, list) or not all(isinstance(r, dict) for r in routes):
+            return None
+        return any(r.get("dst") == "default" and r.get("type", "unicast") == "unicast" for r in routes)
+
+    v4, v6 = await asyncio.gather(family("-4"), family("-6"))
+    if v4 is True or v6 is True:
+        return True
+    if v4 is False and v6 is False:
+        return False
+    return None
+
+
 def _label(n: str, cfg: dict) -> str:
     return f"вход :{cfg['singbox']['port']}" if n == ENTRY else n
 
@@ -1764,6 +1789,10 @@ def health_transition(cfg: dict, n: str, r: dict, prev: dict) -> None:
     st = HSTATE.setdefault(n, {"fails": 0, "down": False})
     thr = int(cfg["notify"]["fail_threshold"])
     label = _label(n, cfg)
+    if r.get("offline"):
+        # Разрыв общей сети не подтверждает аварию или восстановление туннеля.
+        st["fails"] = 0
+        return
     if r.get("ok") is True:
         if st["down"]:
             event("ok", label, f"снова работает ({r.get('rtt_ms')} ms)", kind="recover")
@@ -1819,7 +1848,13 @@ async def health_cycle() -> float | None:
         jobs[n] = (probe(port, h, need_ip, http_ports.get(n)), need_ip)
     _FORCE_IP.difference_update(jobs)
     results = await asyncio.gather(*(j[0] for j in jobs.values()))
+    # Проверяем локальные маршруты только при ошибках, без внешнего контрольного запроса.
+    no_route = False
+    if h["check_default_route"] and any(r.get("ok") is False for r in results):
+        no_route = await has_default_route() is False
     for (n, (_, need_ip)), r in zip(jobs.items(), results, strict=True):
+        if no_route and r.get("ok") is False and r.get("http_ok") is not True:
+            r.update(ok=None, offline=True)
         prev = HEALTH.get(n, {})
         if need_ip and r.get("ok") and "ip_error" not in r:
             r["ip_at"] = r["checked_at"]

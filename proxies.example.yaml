@@ -182,6 +182,7 @@ health:
   interval: 30
   ip_interval: 300
   startup_grace: 10          # секунд после запуска unit; 0 — без ожидания
+  check_default_route: true # при ошибке не считать туннель упавшим, если нет default route
   timeout: 8
 
 notify:
