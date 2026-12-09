@@ -51,7 +51,7 @@ import tarfile
 import tempfile
 import time
 import zipfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -1176,6 +1176,18 @@ def secure_dirs() -> None:
 
 
 # ─────────────────────────────── процессы ──────────────────────────────
+async def stop_child(proc: asyncio.subprocess.Process) -> None:
+    """Завершить дочерний процесс и дождаться закрытия его каналов."""
+    if proc.returncode is None:
+        with suppress(ProcessLookupError):
+            proc.kill()
+    try:
+        # Не ждём бесконечно, если другой процесс унаследовал stdout/stderr.
+        await asyncio.wait_for(proc.communicate(), timeout=3)
+    except asyncio.TimeoutError:
+        print(f"process {proc.pid}: таймаут очистки каналов", file=sys.stderr)
+
+
 async def run(*args: str, timeout: float = 30, env: dict | None = None) -> tuple[int, str, str]:
     try:
         p = await asyncio.create_subprocess_exec(
@@ -1186,8 +1198,11 @@ async def run(*args: str, timeout: float = 30, env: dict | None = None) -> tuple
     try:
         out, err = await asyncio.wait_for(p.communicate(), timeout)
     except asyncio.TimeoutError:
-        p.kill()
-        return 124, "", f"{' '.join(args)}: таймаут"
+        await stop_child(p)
+        return 124, "", f"{args[0]}: таймаут"
+    except asyncio.CancelledError:
+        await stop_child(p)
+        raise
     return p.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace")
 
 
@@ -1248,7 +1263,13 @@ def _spawn(coro) -> None:
         coro.close()
         return
     _BG.add(task)
-    task.add_done_callback(_BG.discard)
+    task.add_done_callback(_background_done)
+
+
+def _background_done(task: asyncio.Task) -> None:
+    _BG.discard(task)
+    if not task.cancelled() and (error := task.exception()) is not None:
+        print(f"background: {type(error).__name__}: {error}", file=sys.stderr)
 
 
 def event(level: str, source: str, msg: str, kind: str | None = None, key: str | None = None) -> None:
@@ -1332,11 +1353,7 @@ async def _send_notification(exe: str, kind: str, title: str, body: str, urgency
     try:
         out, err = await asyncio.wait_for(proc.communicate(), 600)
     except (asyncio.TimeoutError, asyncio.CancelledError) as e:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        await proc.communicate()
+        await stop_child(proc)
         if isinstance(e, asyncio.CancelledError):
             raise
         # Уведомление могло быть показано, но результат неизвестен.
@@ -2494,9 +2511,16 @@ async def lifespan(_: FastAPI):
     NOTIFY_STATE["available"] = shutil.which("notify-send") is not None
     tasks = [asyncio.create_task(f()) for f in (health_loop, resume_watch, monitor_loop, updates_loop)]
     event("info", "панель", "запущена")
-    yield
-    for t in tasks:
-        t.cancel()
+    try:
+        yield
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        pending = list(_BG)
+        for t in pending:
+            t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 app = FastAPI(title="ProxyPanel", version=__version__, lifespan=lifespan,
@@ -2750,16 +2774,24 @@ async def logs_ws(ws: WebSocket, name: str):
         async for line in proc.stdout:
             await ws.send_text(line.decode(errors="replace").rstrip("\n"))
 
-    pump_task = asyncio.create_task(pump())
-    try:
+    async def receive():
         while True:
             await ws.receive_text()
-    except WebSocketDisconnect:
+
+    tasks = [asyncio.create_task(pump()), asyncio.create_task(receive())]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+        # journalctl завершился: не оставляем WebSocket ждать следующего сообщения.
+        await ws.close()
+    except (WebSocketDisconnect, OSError):
         pass
     finally:
-        pump_task.cancel()
-        if proc.returncode is None:
-            proc.kill()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await stop_child(proc)
 
 
 @app.get("/api/config")
