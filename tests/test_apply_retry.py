@@ -71,7 +71,7 @@ def test_failed_restart_retries_only_unfinished_unit(app, apply_setup):
 
 
 def test_failed_disable_does_not_remove_unit(app, apply_setup):
-    calls, failure = apply_setup
+    _, failure = apply_setup
     app.CONF_FILE.write_text("tunnels: {a: {port: 1081, cmd: x}}\n")
     asyncio.run(app.apply_config())
     app.CONF_FILE.write_text("tunnels: {}\n")
