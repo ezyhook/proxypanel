@@ -76,6 +76,7 @@ SECRET_FILE = CONF_DIR / ".clash_secret"
 SINGBOX_JSON = CONF_DIR / "singbox.json"
 STATE_FILE = CONF_DIR / "state.json"
 APPLY_PENDING_FILE = CONF_DIR / ".apply-pending.json"
+RECOVERY_FILE = CONF_DIR / ".recovery.json"
 UNIT_DIR = Path(os.environ.get("PP_UNIT_DIR", HOME / ".config/systemd/user"))
 APPS_DIR = Path(os.environ.get("PP_APPS_DIR", HOME / ".local/share/applications"))
 ENV_DIR = RUN_DIR / "env"            # для pp-run: порты каждого туннеля
@@ -118,6 +119,8 @@ OBFS_PORT_BASE = 52000
 CLI_MODE = False
 COMP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+RECOVERY_DEFAULTS = {"enabled": False, "fail_threshold": 3, "cooldown": 300, "max_restarts": 3, "window": 3600}
 
 DEFAULTS: dict[str, Any] = {
     "panel": {"listen": "127.0.0.1", "port": 8800},
@@ -533,6 +536,7 @@ def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
             if t["socks"] and t.get("port") is None:
                 raise ConfigError(f"туннель {name}: socks: true требует port")
         t["exit"] = bool(t["socks"])
+        t["recovery"] = validate_recovery(name, t.get("recovery", {}), t["exit"])
         hp = t.get("http_port")
         if hp is not None:
             if not t["exit"]:
@@ -736,6 +740,22 @@ def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
         if not isinstance(c, str) or not COMP_NAME_RE.fullmatch(c):
             raise ConfigError(f"updates.components: недопустимое имя компонента {c!r}")
     return cfg
+
+
+def validate_recovery(name: str, raw: Any, has_exit: bool) -> dict:
+    if not isinstance(raw, dict) or set(raw) - RECOVERY_DEFAULTS.keys():
+        raise ConfigError(f"туннель {name}: recovery — словарь известных параметров")
+    policy = {**RECOVERY_DEFAULTS, **raw}
+    if not isinstance(policy["enabled"], bool) or (policy["enabled"] and not has_exit):
+        raise ConfigError(f"туннель {name}: recovery.enabled — bool, требуется SOCKS-выход")
+    for key, lo, hi in (("fail_threshold", 2, 20), ("cooldown", 60, 86400),
+                        ("max_restarts", 1, 10), ("window", 300, 86400)):
+        value = policy[key]
+        if type(value) is not int or not lo <= value <= hi:
+            raise ConfigError(f"туннель {name}: recovery.{key} — целое число {lo}…{hi}")
+    if policy["cooldown"] > policy["window"]:
+        raise ConfigError(f"туннель {name}: recovery.cooldown не больше recovery.window")
+    return policy
 
 
 def _validate_settings(cfg: dict) -> None:
@@ -1229,7 +1249,7 @@ def secure_dirs() -> None:
         d.mkdir(parents=True, mode=0o700, exist_ok=True)
         d.chmod(0o700)
     # Только известные файлы панели, не пользовательские конфиги/внешние ссылки.
-    for path in (CONF_FILE, CONF_FILE.with_suffix(".yaml.bak"), SECRET_FILE, SINGBOX_JSON, STATE_FILE):
+    for path in (CONF_FILE, CONF_FILE.with_suffix(".yaml.bak"), SECRET_FILE, SINGBOX_JSON, STATE_FILE, RECOVERY_FILE):
         if not path.is_symlink() and path.is_file() and stat.S_IMODE(path.stat().st_mode) != 0o600:
             write_if_changed(path, path.read_bytes(), 0o600)
 
@@ -1888,6 +1908,8 @@ _KICK: asyncio.Event | None = None
 IP_FIELDS = ("ip", "country", "city", "org")
 _SUSPEND_OFFSET: float | None = None
 _RESUME_AT: float | None = None
+_RECOVERY_FAILURES: dict[str, tuple[tuple, int]] = {}
+_RECOVERY_WARNED: set[str] = set()
 
 
 def kick(*names: str, immediate: bool = False) -> None:
@@ -1922,6 +1944,7 @@ def observe_resume() -> None:
             cached = {k: result[k] for k in (*IP_FIELDS, "ip_at") if k in result}
             HEALTH[name] = {**cached, "ok": None, "resuming": True}
             _FORCE_IP.add(name)
+    _RECOVERY_FAILURES.clear()
     for state in HSTATE.values():
         state["fails"] = 0  # уже объявленную аварию не считаем устранённой до успешной проверки
     kick()
@@ -2036,6 +2059,93 @@ def health_transition(cfg: dict, n: str, r: dict, prev: dict) -> None:
         st.update(fails=0, down=False)
 
 
+def reserve_recovery(name: str, policy: dict) -> str:
+    """Сохраняем попытку до systemctl; лимит переживает рестарт панели."""
+    try:
+        history = json.loads(RECOVERY_FILE.read_text())
+    except FileNotFoundError:
+        history = {}
+    if not isinstance(history, dict) or any(
+        not isinstance(v, list) or any(type(ts) is not int or ts < 0 for ts in v) for v in history.values()
+    ):
+        raise RuntimeError("некорректная история recovery")
+    now = int(time.time())
+    history = {n: [ts for ts in stamps if ts > now - 86400] for n, stamps in history.items()}
+    stamps = history.get(name, [])
+    if stamps and now - max(stamps) < policy["cooldown"]:
+        return "cooldown"
+    if sum(ts > now - policy["window"] for ts in stamps) >= policy["max_restarts"]:
+        return "limit"
+    history[name] = [*stamps, now]
+    write_if_changed(RECOVERY_FILE, json.dumps(history), 0o600)
+    return "allowed"
+
+
+def recovery_identity(state: dict) -> tuple:
+    return state.get("pid"), state.get("since_monotonic")
+
+
+async def recovery_cycle(cfg: dict, states: dict, results: dict, manual: set, generation, route) -> None:
+    for name in set(_RECOVERY_FAILURES) - cfg["tunnels"].keys():
+        _RECOVERY_FAILURES.pop(name, None)
+        _RECOVERY_WARNED.discard(name)
+    for name, tunnel in cfg["tunnels"].items():
+        policy = tunnel.get("recovery", RECOVERY_DEFAULTS)
+        unit = unit_of(name)
+        state, result = states.get(unit, {}), results.get(name, {})
+        identity = recovery_identity(state)
+        if (not policy["enabled"] or name in manual or route is not True
+                or result.get("ok") is not False or result.get("http_ok") is True
+                or state.get("active") != "active" or not identity[0] or not identity[1]
+                or time.monotonic() - identity[1] < cfg["health"]["startup_grace"]
+                or (generation is not None and time.monotonic() - generation < cfg["health"]["resume_grace"])
+                or time.time() - USER_TOUCH.get(unit, 0) < 20):
+            _RECOVERY_FAILURES.pop(name, None)
+            _RECOVERY_WARNED.discard(name)
+            continue
+        previous, count = _RECOVERY_FAILURES.get(name, (identity, 0))
+        count = count + 1 if previous == identity else 1
+        _RECOVERY_FAILURES[name] = (identity, count)
+        if count < policy["fail_threshold"] or APPLY_LOCK.locked() or pending_apply():
+            continue
+        # Не перезапускаем уже сменившийся/остановленный процесс и не применяем старый конфиг.
+        async with APPLY_LOCK:
+            current = (await units_status([unit])).get(unit, {})
+            if current.get("active") != "active" or recovery_identity(current) != identity:
+                continue
+            if await has_default_route() is not True:
+                _RECOVERY_FAILURES.pop(name, None)
+                continue
+            observe_resume()
+            if (generation != _RESUME_AT or pending_apply() or load_config() != cfg
+                    or time.time() - USER_TOUCH.get(unit, 0) < 20):
+                continue
+            try:
+                decision = reserve_recovery(name, policy)
+            except (OSError, ValueError, RuntimeError) as e:
+                if name not in _RECOVERY_WARNED:
+                    event("warn", name, f"recovery: история недоступна, перезапуск запрещён: {e}")
+                    _RECOVERY_WARNED.add(name)
+                continue
+            if decision == "limit":
+                if name not in _RECOVERY_WARNED:
+                    event("warn", name, "recovery: исчерпан лимит перезапусков", kind="down", key=f"recovery:{name}")
+                    _RECOVERY_WARNED.add(name)
+                continue
+            if decision != "allowed":
+                continue
+            _RECOVERY_WARNED.discard(name)
+            _RECOVERY_FAILURES.pop(name, None)
+            touch(unit)
+            event("warn", name, f"recovery: пробую перезапуск после {count} ошибок")
+            rc, out, err = await sctl("try-restart", unit)
+            if rc:
+                event("error", name, f"recovery: ошибка systemctl: {(err or out).strip() or rc}")
+            else:
+                HEALTH[name] = {"ok": None, "starting": True}
+                kick(name)
+
+
 async def health_cycle() -> float | None:
     """Проверить готовые туннели; вернуть ближайший срок повторной проверки (monotonic)."""
     observe_resume()
@@ -2085,9 +2195,11 @@ async def health_cycle() -> float | None:
     _FORCE_IP.difference_update(jobs)
     results = await asyncio.gather(*(j[0] for j in jobs.values()))
     # Проверяем локальные маршруты только при ошибках, без внешнего контрольного запроса.
-    no_route = False
-    if h["check_default_route"] and any(r.get("ok") is False for r in results):
-        no_route = await has_default_route() is False
+    route = None
+    recovery_enabled = any(t.get("recovery", {}).get("enabled") for t in cfg["tunnels"].values())
+    if (h["check_default_route"] or recovery_enabled) and any(r.get("ok") is False for r in results):
+        route = await has_default_route()
+    no_route = h["check_default_route"] and route is False
     observe_resume()
     if generation != _RESUME_AT:
         # Запрос начат до сна: не публикуем его результат и не считаем ошибку.
@@ -2106,6 +2218,7 @@ async def health_cycle() -> float | None:
                     r[k] = prev[k]
         health_transition(cfg, n, r, prev)
         HEALTH[n] = r
+    await recovery_cycle(cfg, st, dict(zip(jobs, results, strict=True)), manual, generation, route)
     return next_ready
 
 
