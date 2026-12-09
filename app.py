@@ -1338,7 +1338,8 @@ async def _send_notification(exe: str, kind: str, title: str, body: str, urgency
     if proc.returncode != 0:  # старый notify-send без --action
         rc, _, err2 = await run(*base, title, body, timeout=10, env=env)
         if rc != 0:
-            NOTIFY_STATE["last_error"] = (err2 or err.decode(errors="replace")).strip()[:300] or f"notify-send: код {rc}"
+            detail = (err2 or err.decode(errors="replace")).strip()[:300]
+            NOTIFY_STATE["last_error"] = detail or f"notify-send: код {rc}"
             return False
         NOTIFY_STATE["last_error"] = None
         return True
