@@ -475,12 +475,18 @@ function renderComps() {
   }).join("");
 }
 
+let refreshing = false, refreshingComps = false;
 async function refresh() {
-  if (busy) return;
+  if (busy || refreshing || document.hidden) return;
+  refreshing = true;
   try { S = await api("/api/state"); render(); } catch (e) { console.warn(e); }
+  finally { refreshing = false; }
 }
 async function refreshComps() {
+  if (refreshingComps || document.hidden) return;
+  refreshingComps = true;
   try { U = await api("/api/updates"); renderComps(); } catch (e) { console.warn(e); }
+  finally { refreshingComps = false; }
 }
 const ACT_RU = {start: "запущен", stop: "остановлен", restart: "перезапущен", enable: "автозапуск включён", disable: "автозапуск выключен"};
 async function act(name, action) {
@@ -645,6 +651,9 @@ window.addEventListener("beforeunload", e => { if ($("#edDlg").open && edDirty()
 
 refresh(); refreshComps();
 setInterval(refresh, 3000); setInterval(refreshComps, 15000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) { refresh(); refreshComps(); }
+});
 </script>
 </body>
 </html>

@@ -398,7 +398,15 @@ def _sync_ports_from_file(name: str, t: dict, cfg: dict) -> None:
                                     f"({val}) разные — главный proxies.yaml, в файле панель подставит {t[key]}")
 
 
-def parse_config(text: str) -> dict:
+def _config_text(path: Path, sources: dict[Path, str] | None = None) -> str:
+    if sources is None:
+        return path.read_text()
+    if path not in sources:
+        sources[path] = path.read_text()
+    return sources[path]
+
+
+def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
     try:
         raw = yaml.safe_load(text) or {}
     except yaml.YAMLError as e:
@@ -447,7 +455,7 @@ def parse_config(text: str) -> dict:
                 raise ConfigError(f"туннель {name}: config — путь к файлу")
             src = _conf_path(conf)
             try:
-                t["_config_text"] = src.read_text()
+                t["_config_text"] = _config_text(src, sources)
             except OSError as e:
                 raise ConfigError(f"туннель {name}: не читается config {src}: {e.strerror}") from None
             t["_config_src"] = str(src)
@@ -507,7 +515,7 @@ def parse_config(text: str) -> dict:
             t.setdefault("kind", KIND_ALIASES.get(_prog(t["cmd"]), _prog(t["cmd"])))
             if "_config_text" in t:
                 _sync_ports_from_file(name, t, cfg)
-                if client_kind(t) == "wireproxy" and (awg := _awg_params(name, t)):
+                if client_kind(t) == "wireproxy" and (awg := _awg_params(name, t, sources)):
                     # обычный wireproxy молча пропустит Jc/H1… и будет слать чистый WireGuard — сервер AWG не ответит
                     raise ConfigError(f"туннель {name}: в конфиге параметры AmneziaWG ({', '.join(awg[:4])}…) — "
                                       "укажите kind: amneziawg (клиент wireproxy-awg)")
@@ -603,7 +611,7 @@ def parse_config(text: str) -> dict:
             if "_config_text" not in t:
                 raise ConfigError(f"туннель {name}: для obfuscator укажите config: (файл wireproxy) — "
                                   "панель сама направит Endpoint на обфускатор")
-            eps = _wireproxy_endpoints(name, t)
+            eps = _wireproxy_endpoints(name, t, sources)
             if len(eps) > 1 and not ob.get("target"):
                 raise ConfigError(f"туннель {name}: несколько [Peer] — задайте obfuscator.target явно")
             target = ob.get("target") or (eps[0] if eps else None)
@@ -769,7 +777,7 @@ def run_targets(cfg: dict) -> dict[str, dict]:
     return out
 
 
-def _wireproxy_endpoints(name: str, t: dict) -> list[str]:
+def _wireproxy_endpoints(name: str, t: dict, sources: dict[Path, str] | None = None) -> list[str]:
     """Endpoint сервера из wireproxy-конфига (или из подключённого WGConfig)."""
     text = t["_config_text"]
     eps = ini_values(text, "Peer", "Endpoint")
@@ -778,29 +786,49 @@ def _wireproxy_endpoints(name: str, t: dict) -> list[str]:
         if inc:
             p = _conf_path(inc[0])
             try:
-                t["_wg_include"] = (str(p), p.read_text())
+                t["_wg_include"] = (str(p), _config_text(p, sources))
             except OSError as e:
                 raise ConfigError(f"туннель {name}: не читается WGConfig {p}: {e.strerror}") from None
             eps = ini_values(t["_wg_include"][1], "Peer", "Endpoint")
     return eps
 
 
-def _awg_params(name: str, t: dict) -> list[str]:
+def _awg_params(name: str, t: dict, sources: dict[Path, str] | None = None) -> list[str]:
     """Параметры AmneziaWG в [Interface] конфига wireproxy или подключённого WGConfig."""
     text = t["_config_text"]
     inc = ini_values(text, "Interface", "WGConfig") or ini_values(text, "", "WGConfig")
     if inc:
         try:
-            text += "\n" + _conf_path(inc[0]).read_text()
+            text += "\n" + _config_text(_conf_path(inc[0]), sources)
         except OSError as e:
             raise ConfigError(f"туннель {name}: не читается WGConfig {_conf_path(inc[0])}: {e.strerror}") from None
     return [k for k in AWG_KEYS if ini_values(text, "Interface", k)]
 
 
+_CONFIG_CACHE: tuple[Path, Path, dict[Path, str], dict] | None = None
+
+
 def load_config() -> dict:
+    global _CONFIG_CACHE
     if not CONF_FILE.exists():
+        _CONFIG_CACHE = None
         raise ConfigError(f"нет файла {CONF_FILE}")
-    return parse_config(CONF_FILE.read_text())
+    # Сравниваем содержимое, не mtime: внешние правки и атомарные замены видны сразу.
+    sources: dict[Path, str] = {}
+    text = _config_text(CONF_FILE, sources)
+    cached = _CONFIG_CACHE
+    if cached is not None and cached[:2] == (CONF_FILE, CONF_DIR):
+        try:
+            if all(_config_text(path, sources) == old for path, old in cached[2].items()):
+                return copy.deepcopy(cached[3])
+        except OSError:
+            pass  # повторный разбор сообщит об отсутствующем/недоступном файле
+    _CONFIG_CACHE = None
+    # Не сохраняем в кэше зависимости, которые больше не используются.
+    sources = {CONF_FILE: text}
+    cfg = parse_config(text, sources=sources)
+    _CONFIG_CACHE = (CONF_FILE, CONF_DIR, sources, copy.deepcopy(cfg))
+    return cfg
 
 
 def try_config() -> dict | None:
