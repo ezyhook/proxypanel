@@ -1348,6 +1348,29 @@ def _session_env() -> dict[str, str]:
     return env
 
 
+async def _open_panel(url: str, env: dict[str, str]) -> None:
+    # С linger панель может стартовать раньше Hyprland. Берём актуальный дисплей при клике.
+    rc, out, _ = await run("systemctl", "--user", "show-environment", "--output=json", timeout=3, env=env)
+    if rc == 0:
+        with suppress(json.JSONDecodeError):  # старые версии systemd выводят обычный текст
+            session = json.loads(out)
+            if isinstance(session, dict):
+                keys = ("WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE")
+                env = {**env, **{k: session[k] for k in keys if k in session}}
+    for opener in (["xdg-open", url], ["gio", "open", url]):
+        if (await run(*opener, timeout=10, env=env))[0] == 0:
+            break
+
+
+def _notify_executable() -> str | None:
+    exe = shutil.which("notify-send")
+    NOTIFY_STATE["available"] = exe is not None
+    if not exe:
+        NOTIFY_STATE["last_error"] = ("notify-send не найден. Установите libnotify (Arch Linux) "
+                                      "или libnotify-bin (Debian/Ubuntu).")
+    return exe
+
+
 async def notification_owner(env: dict[str, str]) -> bool | None:
     """Не активируем сервис уведомлений до входа в графическую сессию."""
     address = env.get("DBUS_SESSION_BUS_ADDRESS")
@@ -1372,10 +1395,8 @@ async def desktop_notify(kind: str, key: str, title: str, body: str, urgency: st
     if (not force and kind not in ("recover", "update") and key in NOTIFY_LAST
             and now - NOTIFY_LAST[key] < n["cooldown"]):
         return False
-    exe = shutil.which("notify-send")
-    NOTIFY_STATE["available"] = exe is not None
+    exe = _notify_executable()
     if not exe:
-        NOTIFY_STATE["last_error"] = "notify-send не найден (sudo apt install libnotify-bin)"
         return False
     if not force:
         _NOTIFY_PENDING.add(key)
@@ -1386,7 +1407,7 @@ async def desktop_notify(kind: str, key: str, title: str, body: str, urgency: st
             NOTIFY_STATE["last_error"] = ("нет активного D-Bus-сервиса уведомлений" if owner is False
                                           else "не удалось проверить D-Bus-сервис уведомлений")
             return False
-        ok = await _send_notification(exe, kind, title, body, urgency, env, (cfg or DEFAULTS)["panel"]["port"])
+        ok = await _send_notification(exe, kind, title, body, urgency, env, panel_url((cfg or DEFAULTS)["panel"]))
         if ok and not force:
             NOTIFY_LAST[key] = time.monotonic()
         return ok
@@ -1396,7 +1417,7 @@ async def desktop_notify(kind: str, key: str, title: str, body: str, urgency: st
 
 
 async def _send_notification(exe: str, kind: str, title: str, body: str, urgency: str,
-                             env: dict[str, str], port: int) -> bool:
+                             env: dict[str, str], url: str) -> bool:
     base = [exe, "-a", "ProxyPanel", "-i", ICONS.get(kind, "dialog-information"), "-u", urgency]
     if kind == "test":  # API не должен ждать закрытия уведомления или клика
         rc, _, err = await run(*base, title, body, timeout=10, env=env)
@@ -1428,10 +1449,7 @@ async def _send_notification(exe: str, kind: str, title: str, body: str, urgency
         return True
     NOTIFY_STATE["last_error"] = None
     if out.decode().strip() == "open":
-        url = f"http://127.0.0.1:{port}/"
-        for opener in (["xdg-open", url], ["gio", "open", url]):
-            if (await run(*opener, timeout=10, env=env))[0] == 0:
-                break
+        await _open_panel(url, env)
     return True
 
 
@@ -2636,7 +2654,7 @@ async def updates_loop() -> None:
 async def lifespan(_: FastAPI):
     secure_dirs()
     load_state()
-    NOTIFY_STATE["available"] = shutil.which("notify-send") is not None
+    _notify_executable()
     tasks = [asyncio.create_task(f()) for f in (health_loop, resume_watch, monitor_loop, updates_loop)]
     event("info", "панель", "запущена")
     try:

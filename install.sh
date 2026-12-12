@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Установка/обновление ProxyPanel для текущего пользователя (Ubuntu 24.04+/26.04).
+# Установка/обновление ProxyPanel для текущего пользователя (Debian, Ubuntu, Arch Linux).
 # Запускать от обычного пользователя, НЕ от root:  ./install.sh
 #
 #   ~/main/bin                        бинарники (sing-box, hysteria, wireproxy, wireproxy-awg, wg-obfuscator)
@@ -24,17 +24,44 @@ PY="$APP_DIR/venv/bin/python"
 OLD_CONF="$HOME/.config/proxypanel"
 OLD_APP="$HOME/.local/share/proxypanel"
 
+if ! systemctl --user show -p Version >/dev/null 2>&1; then
+  echo "Недоступен systemd --user. Запустите ./install.sh в своей сессии из обычного терминала." >&2
+  exit 1
+fi
+
 echo "==> Системные пакеты"
+# shellcheck source=/dev/null
+source /etc/os-release
+case " $ID ${ID_LIKE:-} " in
+  *" arch "*)
+    packages=(python autossh libnotify openbsd-netcat proxychains-ng iproute2 xdg-utils)
+    query=(pacman -Q)
+    ;;
+  *" debian "*|*" ubuntu "*)
+    packages=(python3-venv autossh libnotify-bin netcat-openbsd proxychains4)
+    query=(dpkg -s)
+    ;;
+  *)
+    echo "Дистрибутив $ID не поддерживается. Нужен Arch Linux, Debian или Ubuntu." >&2
+    exit 1
+    ;;
+esac
 missing=()
-for pkg in python3-venv autossh libnotify-bin netcat-openbsd proxychains4; do
-  dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+for pkg in "${packages[@]}"; do
+  "${query[@]}" "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
 done
 if ((${#missing[@]})); then
   echo "    ставлю: ${missing[*]}"
-  sudo apt-get update -qq
-  sudo apt-get install -y "${missing[@]}"
+  if [[ ${query[0]} == pacman ]]; then
+    # Не обновляем базы отдельно от системы (pacman -Sy приводит к частичному обновлению).
+    sudo pacman -S --needed "${missing[@]}"
+  else
+    sudo apt-get update -qq
+    sudo apt-get install -y "${missing[@]}"
+  fi
 fi
 
+umask 077
 mkdir -p "$BIN_DIR" "$MAIN/.config" "$APP_DIR/static" "$UNIT_DIR"
 
 # ── миграция со старой раскладки (~/.config/proxypanel) ──
@@ -63,7 +90,10 @@ mkdir -p "$HOME/.local/bin"
 ln -sf "$BIN_DIR/pp-run" "$HOME/.local/bin/pp-run"
 
 echo "==> Python venv и зависимости"
-[[ -x "$PY" ]] || python3 -m venv "$APP_DIR/venv"
+# После смены версии Python в Arch ссылка на python3 может работать, а pip в venv уже нет.
+if [[ ! -x "$PY" ]] || ! "$PY" -m pip --version >/dev/null 2>&1; then
+  python3 -m venv "$APP_DIR/venv"
+fi
 "$PY" -m pip install -q --upgrade pip
 "$PY" -m pip install -q -r "$APP_DIR/requirements.txt"
 
@@ -96,6 +126,7 @@ RestartSec=3
 [Install]
 WantedBy=default.target
 EOF
+chmod 0644 "$UNIT_DIR/pp-panel.service"
 
 systemctl --user daemon-reload
 systemctl --user enable pp-panel.service >/dev/null
@@ -150,3 +181,7 @@ EOF
 fi
 echo
 echo "Панель: $PANEL_URL"
+if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} || ${XDG_CURRENT_DESKTOP:-} == *Hyprland* ]]; then
+  echo "Hyprland: для уведомлений нужен запущенный mako, swaync или другой демон уведомлений."
+  echo "Проверка в панели → «События» → «Тест уведомления»."
+fi

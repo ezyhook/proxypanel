@@ -43,7 +43,11 @@ The UI and docs are in Russian.*
 
 ## Быстрый старт
 
-Ubuntu 24.04+ / Debian 12+ (systemd, Python ≥ 3.10). Запускать от обычного пользователя:
+Поддерживаются Arch Linux (включая Hyprland), Ubuntu 24.04+ и Debian 12+.
+Нужны systemd с пользовательской сессией, Git и доступ к `sudo`. На Arch перед первой
+установкой обновите систему и установите Git командой `sudo pacman -Syu --needed git`.
+
+Запустите установщик в терминале от обычного пользователя.
 
 ```bash
 git clone https://github.com/ezyhook/proxypanel.git && cd proxypanel
@@ -53,15 +57,20 @@ git clone https://github.com/ezyhook/proxypanel.git && cd proxypanel
 Откройте http://127.0.0.1:8800 → «Конфиг». Опишите туннели (пример с комментариями
 уже лежит в конфиге) → «Сохранить и применить».
 
-Пошаговое руководство по настройке со всеми полями и значениями по умолчанию — [docs/configuration.md](docs/configuration.md).
+Пошаговое руководство — [docs/configuration.md](docs/configuration.md).
+Для Hyprland см. [настройку уведомлений и открытия панели](docs/configuration.md#hyprland).
 
-`install.sh` делает следующее:
-- ставит пакеты `python3-venv autossh libnotify-bin netcat-openbsd proxychains4`;
-- кладёт приложение в `~/main/.local/share/proxypanel`, а `pp-run` — в `~/main/bin`
-  (со ссылкой в `~/.local/bin`);
-- включает linger — автозапуск сервисов до входа в систему;
-- скачивает недостающие бинарники;
-- на свежей установке кладёт пример `proxies.yaml` и образцы конфигов клиентов.
+`install.sh` определяет дистрибутив и устанавливает недостающие пакеты.
+
+| Система | Пакеты |
+|---|---|
+| Arch Linux | `python autossh libnotify openbsd-netcat proxychains-ng iproute2 xdg-utils` |
+| Ubuntu / Debian | `python3-venv autossh libnotify-bin netcat-openbsd proxychains4` |
+
+Скрипт создаёт venv (Python ≥ 3.10) в `~/main/.local/share/proxypanel`, кладёт `pp-run`
+в `~/main/bin` со ссылкой в `~/.local/bin`, включает linger для запуска служб до входа
+в систему и скачивает недостающие бинарники. При первой установке он также копирует
+пример `proxies.yaml` и образцы конфигов клиентов.
 
 Повторный запуск обновляет панель, ваши конфиги он не трогает. Удаление: `./uninstall.sh`
 (конфиги и `~/main/bin` остаются).
@@ -291,7 +300,7 @@ pp-run de-wg telegram-desktop        # Telegram через de-wg
 pp-run nl-hy2 google-chrome          # Chrome с отдельным профилем через nl-hy2
 pp-run vps1-ssh curl ifconfig.co     # консольная программа
 pp-run de-wg                         # оболочка, где всё запущенное идёт через de-wg
-pp-run -f vps1-ssh some-app          # принудительно через proxychains4
+pp-run -f vps1-ssh some-app          # принудительно через proxychains
 ```
 
 **Если туннель остановлен,** `pp-run` сам запускает его unit и ждёт открытия порта.
@@ -305,7 +314,7 @@ pp-run -f vps1-ssh some-app          # принудительно через pro
 | Telegram | передаёт `tg://socks?…`: Telegram один раз спросит «Включить прокси?» |
 | Electron: VS Code, Discord, Slack, Obsidian, Signal… | `--proxy-server` (если программа уже открыта — сначала закройте) |
 | всё остальное | `ALL_PROXY`, `HTTP(S)_PROXY`, `NO_PROXY`: понимают curl, git, pip, npm, Go-программы, большинство CLI |
-| `-f` / `--force` | proxychains4: для программ, игнорирующих прокси (кроме статически собранных) |
+| `-f` / `--force` | proxychains-ng (Arch) или proxychains4 (Debian/Ubuntu) для программ, игнорирующих прокси (кроме статически собранных) |
 
 **Почему у браузера отдельный профиль.** Уже открытый браузер игнорирует флаги прокси:
 новое окно откроется в старом процессе без туннеля. Отдельный профиль на туннель

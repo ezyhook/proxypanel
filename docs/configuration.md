@@ -4,7 +4,9 @@
 
 Вся настройка — один файл `~/main/.config/proxypanel/proxies.yaml`: правите его в панели (раздел «Конфиг») или в редакторе, затем «Применить». Панель слушает только http://127.0.0.1:8800 и пароля не имеет.
 
-1. Установка (Ubuntu 24.04+ / Debian 12+, от обычного пользователя, не root):
+1. На Arch Linux сначала выполните `sudo pacman -Syu --needed git`.
+   Затем на Arch Linux, Ubuntu 24.04+ или Debian 12+ запустите установку от обычного пользователя
+   в терминале своей сессии.
 
    ```bash
    git clone https://github.com/ezyhook/proxypanel.git && cd proxypanel
@@ -21,6 +23,37 @@
 
 ```bash
 ~/main/.local/share/proxypanel/venv/bin/python ~/main/.local/share/proxypanel/app.py apply
+```
+
+## Hyprland
+
+Пользовательская служба systemd запускает панель ещё до входа в Hyprland.
+Добавлять панель в автозапуск Hyprland не нужно.
+Установщик не меняет конфиг композитора. Проверить службу можно командой
+`systemctl --user status pp-panel.service`. Если после обновления Python в Arch
+панель перестала запускаться, повторите `./install.sh` из каталога проекта для восстановления venv.
+
+**Уведомления необязательны.** Если уже запущен swaync, mako или другой демон уведомлений,
+сразу нажмите «События» → «Тест уведомления». Без демона события доступны в самой панели.
+
+Если демона нет, можно установить mako командой `sudo pacman -S --needed mako`.
+Запустите `mako` в терминале для проверки. Чтобы mako запускался при входе,
+добавьте обработчик в `~/.config/hypr/hyprland.lua`.
+
+```lua
+hl.on("hyprland.start", function()
+    hl.exec_cmd("mako")
+end)
+```
+
+Для старого формата `hyprland.conf` достаточно строки `exec-once = mako`.
+Если уведомления приходят, но кнопка «Открыть панель» не запускает браузер,
+проверьте `xdg-open http://127.0.0.1:8800` в терминале Hyprland. Если браузер открывается,
+передайте переменные текущей сессии в D-Bus и systemd и повторите проверку на новом
+уведомлении с кнопкой.
+
+```bash
+dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
 ```
 
 ## Структура proxies.yaml
@@ -276,7 +309,7 @@ pp-run -l                         # туннели, порты, состояни
 pp-run de-wg telegram-desktop     # Telegram через de-wg
 pp-run nl-hy2 google-chrome       # Chrome с отдельным профилем
 pp-run vps1-ssh curl ifconfig.co  # консольная программа
-pp-run -f vps1-ssh some-app       # принудительно через proxychains4
+pp-run -f vps1-ssh some-app       # принудительно через proxychains
 ```
 
 Остановленный туннель pp-run запустит сам. Браузеры получают отдельный профиль на туннель в `~/main/profiles/`, Telegram — предложение включить прокси, Electron-программы — `--proxy-server`, остальные — `ALL_PROXY`/`HTTP(S)_PROXY`.

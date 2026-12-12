@@ -5,7 +5,7 @@
 #   pp-run nl-hy2 google-chrome        Chrome с отдельным профилем через nl-hy2
 #   pp-run vps1-ssh curl ifconfig.co   любая консольная программа
 #   pp-run de-wg                       оболочка, где весь трафик программ идёт через de-wg
-#   pp-run -f de-wg some-app           принудительно через proxychains4
+#   pp-run -f de-wg some-app           принудительно через proxychains
 #   pp-run -l                          список туннелей
 #
 # Порты берутся из ~/main/.config/proxypanel/run/env/<туннель>.env (их пишет панель при «Применить»).
@@ -29,7 +29,7 @@ usage() {
   cat <<'EOF'
 
 Флаги:
-  -f, --force           через proxychains4 (для программ, которые игнорируют прокси;
+  -f, --force           через proxychains (для программ, которые игнорируют прокси,
                         не работает со статически собранными, например Go-программами)
   -e, --env             только переменные окружения, без особой обработки браузеров/Telegram
       --shared-profile  браузер со своим обычным профилем (флаги прокси сработают,
@@ -114,7 +114,7 @@ fi
 
 if ((force)); then
   pc=$(command -v proxychains4 || command -v proxychains || true)
-  [[ -n "$pc" ]] || die "нет proxychains4: sudo apt install proxychains4"
+  [[ -n "$pc" ]] || die "нужен proxychains-ng (Arch Linux) или proxychains4 (Debian/Ubuntu)"
   log "$1 через proxychains → $name"
   exec "$pc" -q -f "$PCHAINS/$name.conf" "$@"
 fi

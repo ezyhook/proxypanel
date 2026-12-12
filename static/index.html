@@ -435,8 +435,7 @@ const sb_unit = () => (S.singbox || {}).unit;
 function renderEvents() {
   const ev = S.events || [];
   const n = S.notify || {};
-  $("#notifyMeta").innerHTML = n.available === false ? '<span class="warn">notify-send не найден: sudo apt install libnotify-bin</span>'
-    : n.last_error ? `<span class="warn">уведомления: ${esc(n.last_error)}</span>` : "";
+  $("#notifyMeta").innerHTML = n.last_error ? `<span class="warn">уведомления: ${esc(n.last_error)}</span>` : "";
   $("#events").innerHTML = ev.length ? ev.map(e => `<div class="ev"><time>${hhmm(e.ts)}</time><span class="dot ${e.level}"></span>
     <span class="src" title="${esc(e.source)}">${esc(e.source)}</span><span>${esc(e.msg)}</span></div>`).join("")
     : `<div class="ev"><span class="mute" style="grid-column:1/-1">Событий пока нет</span></div>`;

@@ -105,3 +105,34 @@ def test_manual_notification_has_no_action_and_ignores_disabled_setting(app, not
     assert asyncio.run(app.api_notify_test()) == {"ok": True}
     assert not app.NOTIFY_LAST
     assert app.NOTIFY_STATE["last_error"] is None
+
+
+def test_missing_notify_send_lists_both_packages(app, notify_setup, monkeypatch):
+    monkeypatch.setattr(app.shutil, "which", lambda name: None)
+    assert not asyncio.run(app.desktop_notify("down", "a", "title", "body"))
+    assert app.NOTIFY_STATE["available"] is False
+    assert "libnotify (Arch Linux)" in app.NOTIFY_STATE["last_error"]
+    assert "libnotify-bin" in app.NOTIFY_STATE["last_error"]
+
+
+@pytest.mark.parametrize("output,display", [
+    ('{"WAYLAND_DISPLAY":"wayland-2","XDG_CURRENT_DESKTOP":"Hyprland","PATH":"/other"}', "wayland-2"),
+    ("WAYLAND_DISPLAY=wayland-2", "wayland-1"),  # systemd без JSON
+])
+def test_notification_uses_current_display_only_for_opener(app, monkeypatch, output, display):
+    original = {"PATH": "/usr/bin", "WAYLAND_DISPLAY": "wayland-1"}
+    calls = []
+
+    async def run(*args, env, **kwargs):
+        calls.append(args)
+        if args[0] == "systemctl":
+            return 0, output, ""
+        assert env["WAYLAND_DISPLAY"] == display
+        assert env["PATH"] == "/usr/bin"
+        return 0, "", ""
+
+    monkeypatch.setattr(app, "run", run)
+    asyncio.run(app._open_panel("http://[::1]:8800", original))
+    assert calls == [("systemctl", "--user", "show-environment", "--output=json"),
+                     ("xdg-open", "http://[::1]:8800")]
+    assert original == {"PATH": "/usr/bin", "WAYLAND_DISPLAY": "wayland-1"}
