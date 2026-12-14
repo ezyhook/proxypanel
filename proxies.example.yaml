@@ -21,6 +21,9 @@
 #                             ставит вход на port (и http_port), а при via — detour
 #     В первых двух панель сама собирает отдельный процесс sing-box: работают via, obfuscator.
 #
+# reject_blocked: true у native endpoint без via включает локальное разрешение DNS
+# и отклоняет адреса loopback и нулевые адреса. По умолчанию выключено.
+#
 # Порты — одно место правды:
 #       port       SOCKS5-порт; http_port — ещё и HTTP-прокси (ssh и т.п. — через мост HTTP→SOCKS)
 #       Если port/http_port не указаны здесь, берутся из файла клиента (BindAddress, listen,
@@ -182,9 +185,21 @@ health:
   interval: 30
   ip_interval: 300
   startup_grace: 10          # секунд после запуска unit; 0 — без ожидания
-  resume_grace: 5            # секунд после обнаружения выхода из сна
-  check_default_route: true # при ошибке не считать туннель упавшим, если нет default route
-  timeout: 8
+  resume_grace: 15           # секунд после обнаружения выхода из сна
+  check_default_route: true  # при ошибке не считать туннель упавшим, если нет default route
+  timeout: 8                 # на каждый запрос
+  urls:                      # для одного адреса можно оставить старое поле url
+    - https://www.gstatic.com/generate_204
+    - https://cp.cloudflare.com/generate_204
+  min_success: 1             # остановиться после первого успеха
+  adaptive: true             # увеличить паузы после 3, 6 и 11 ошибок
+  slow_ms: 1500
+  recovery:                  # для одного туннеля добавьте ему recovery: {enabled: true}
+    enabled: false
+    fail_threshold: 4
+    cooldown: 300
+    max_attempts: 3
+    window: 3600
 
 notify:
   enabled: true

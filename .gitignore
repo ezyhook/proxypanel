@@ -24,3 +24,6 @@ run/
 .vscode/
 *.swp
 .DS_Store
+
+# Local recovery budget
+.recovery.json

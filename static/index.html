@@ -28,7 +28,7 @@ main{max-width:1200px;margin:0 auto;padding:4px 20px 40px}
 .entry{display:flex;gap:10px;align-items:center;font-family:var(--mono);font-size:13px;
   background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
 .spacer{flex:1}
-nav{display:flex;gap:4px}
+nav{display:flex;flex-wrap:wrap;gap:4px}
 nav a{color:var(--mute);text-decoration:none;padding:4px 9px;border-radius:6px;font-size:13px}
 nav a:hover{color:var(--text);background:var(--panel2)}
 nav a .badge{background:var(--acc);color:#0b1020;border-radius:9px;padding:0 6px;font-size:11px;font-weight:700;margin-left:4px}
@@ -149,6 +149,16 @@ a.btn:hover{border-color:var(--acc)}
   .ev>span:last-child{grid-column:1/-1}
   h2{flex-wrap:wrap}
 }
+.kv>span.probe:nth-child(even){white-space:normal;overflow-wrap:anywhere}
+.history{font-size:12px;border-top:1px solid var(--line);padding-top:8px;overflow-wrap:anywhere}
+.history summary{color:var(--mute);cursor:pointer}
+.history summary b{color:var(--text);margin:0 6px}
+.history .kv{margin:8px 0}
+.history .mono{font-size:11.5px}
+.plot{display:flex;align-items:flex-end;gap:2px;height:36px;margin-top:8px}
+.plot i{flex:1;border-radius:2px 2px 0 0}
+.scale{display:flex;justify-content:space-between;color:var(--mute);font-size:11px;margin-top:3px}
+@media(max-width:400px){.grid{grid-template-columns:minmax(0,1fr)}.entry{flex-wrap:wrap}}
 </style>
 </head>
 <body>
@@ -259,19 +269,62 @@ function shortPath(p) {
 function stateText(u) {
   if (!u || !u.loaded) return ["", "не установлен — нажмите «Применить»"];
   if (u.active === "activating" && u.sub === "auto-restart") return ["failed", "падает, перезапуск…"];
+  if (u.active === "active" && u.sub === "running") return ["active", "процесс запущен"];
+  if (u.active === "inactive") return ["inactive", "остановлен"];
+  if (u.active === "failed") return ["failed", "процесс завершился с ошибкой"];
   return [u.active, `${u.active}${u.sub && u.sub !== "running" && u.sub !== u.active ? " / " + u.sub : ""}`];
 }
 function healthHtml(h) {
   const dash = '<span class="mute">—</span>';
   if (h?.starting) return ['<span class="mute">подключается…</span>', dash, ""];
-  if (h?.resuming) return ['<span class="mute">после сна…</span>', dash, ""];
   if (h?.offline) return ['<span class="mute" title="Нет маршрута по умолчанию IPv4/IPv6">нет маршрута</span>', dash, ""];
-  if (!h || h.ok === null || h.ok === undefined) return [dash, dash, ""];
-  let rtt = h.ok ? `<span class="${h.rtt_ms > 1500 ? "warn" : "ok"}">${h.rtt_ms} ms</span>`
-                 : `<span class="bad" title="${esc(h.error)}">ошибка</span>`;
-  if (h.http_ok === false) rtt += ` <span class="bad" title="${esc(h.http_error || "")}">· HTTP не отвечает</span>`;
+  if (h?.resuming) return ['<span class="mute">после сна…</span>', dash, ""];
+  if (h?.ok == null) return [dash, dash, ""];
+  const reasons = {dns:"ошибка DNS", tls:"ошибка TLS", timeout:"таймаут", socks:"ошибка SOCKS",
+    connect:"нет соединения", status:"ответ HTTP", client:"ошибка проверки", mixed:"не отвечает"};
+  const partial = h.partial || h.http_partial || (typeof h.http_ok === "boolean" && h.http_ok !== h.ok);
+  const tip = (h.failures || []).map(e => e.host + " · " + e.message).join("\n");
+  let rtt = h.ok ? `<span class="${h.slow || partial ? "warn" : "ok"}" title="${esc(tip)}">${h.rtt_ms} мс${h.slow ? " · медленно" : ""}</span>`
+                 : `<span class="bad" title="${esc(h.error)}">${esc(reasons[h.error_kind] || "не отвечает")}</span>`;
+  if (partial) rtt += ' <span class="warn">· частично</span>';
+  if (h.http_ok === false) rtt += ` <span class="bad" title="${esc(h.http_error)}">· сбой HTTP</span>`;
+  if (!h.ok && h.http_ok) rtt += ' <span class="ok">· HTTP работает</span>';
   const ip = h.ip ? `${esc(h.ip)} ${esc(h.country || "")}` : dash;
-  return [rtt, ip, h.org ? esc(h.org) : ""];
+  const stale = (h.ip_error || (h.ip && !h.ok)) ? ' <span class="warn" title="Не удалось обновить внешний IP">· не обновлён</span>' : "";
+  return [rtt, ip + stale, h.org ? esc(h.org) : ""];
+}
+
+function statsHtml(t) {
+  const s = t.stats, h = t.health || {};
+  if (!s) return "";
+  const pct = s.samples ? s.success_pct.toLocaleString("ru-RU") + "%" : "нет данных";
+  const max = Math.max(1, ...s.series);
+  const bars = s.series.map((v, i) => {
+    const age = (48-i) / 2;
+    const label = v == null ? "нет данных" : v < 0 ? "сбой" : v + " мс";
+    const color = v == null ? "line" : v < 0 ? "bad" : "acc";
+    const height = v == null ? 3 : v < 0 ? 8 : Math.max(5, Math.round(v / max * 32));
+    return `<i style="height:${height}px;background:var(--${color})" title="${age}–${age-0.5} ч назад · ${label}"></i>`;
+  }).join("");
+  const note = ["SOCKS", "HTTP"].flatMap((key,i) => (i ? h.http_failures || [] : h.failures || [])
+    .map(e => key + " · " + e.host + " · " + e.message));
+  const ips = s.ips.slice().reverse().map(([at,ip]) => `<div class="mono">${hhmm(at)} · ${esc(ip)}</div>`).join("");
+  const delay = Math.ceil(h.retry_at - Date.now()/1000);
+  return `<details class="history" data-tunnel="${esc(t.name)}">
+    <summary title="Успешные автоматические проверки SOCKS за время работы панели">Проверки за 24 ч <b>${pct}</b> <span class="mute">${s.passed}/${s.samples}</span></summary>
+    <div class="plot" role="img" aria-label="Средняя задержка за каждые 30 минут. Красный означает сбой.">${bars}</div>
+    <div class="scale"><span>−24 ч</span><span>RTT · 30 мин</span><span>сейчас</span></div>
+    <div class="kv">
+      <span>последний успех</span><span>${ago(s.last_ok)}</span>
+      <span>ошибок подряд</span><span>${s.failures}</span>
+      ${s.outage_s == null ? "" : `<span>сбой длится</span><span>${Math.floor(s.outage_s/60)} мин ${s.outage_s%60} с</span>`}
+      ${delay > 0 ? `<span>повтор через</span><span>≈ ${delay} с</span>` : ""}
+      <span>автоперезапуск</span><span>${t.recovery ? "включён" : "выключен"} · ${s.recoveries} за 24 ч</span>
+    </div>
+    ${note.length ? `<div class="warn">${esc([...new Set(note)].join(" · "))}</div>` : ""}
+    ${s.last_error ? `<div class="mute">Последняя ошибка · ${esc(s.last_error)}</div>` : ""}
+    ${ips ? `<div class="mute">Внешний IP</div>${ips}` : ""}
+  </details>`;
 }
 
 function render() {
@@ -293,7 +346,7 @@ function render() {
       <span class="mute">→</span><span>${ip}</span><span>${rtt}</span>`;
   } else {
     const ts = S.tunnels || [], up = ts.filter(t => t.unit && t.unit.active === "active").length;
-    const bad = ts.filter(t => t.health && t.health.ok === false).length;
+    const bad = ts.filter(t => t.health?.ok === false && !t.health.http_ok).length;
     $("#entry").innerHTML = `<span class="dot ${bad ? "warn" : up ? "active" : ""}"></span><span>раздельный режим</span>
       <span class="mute">·</span><span>${up}/${ts.length} работают${bad ? ` · <span class="bad">${bad} не отвечают</span>` : ""}</span>`;
   }
@@ -317,8 +370,10 @@ function render() {
   if (sb.enabled) cards.push(card("singbox", {name: "singbox", kind: "комбинатор", description: "единый вход и группы поверх отдельных туннелей",
     port: sb.port, socks: true, requires: [], chain: ["singbox"], unit: sb.unit, health: sb.health,
     problems: sb.problems, looping: sb.looping}));
+  const expanded = new Set([...document.querySelectorAll(".history[open]")].map(d => d.dataset.tunnel));
   $("#tunnels").innerHTML = cards.join("") || `<div class="empty">Туннелей нет — откройте «Конфиг».</div>`;
 
+  document.querySelectorAll(".history").forEach(d => { d.open = expanded.has(d.dataset.tunnel); });
   renderApps();
   renderEvents();
 }
@@ -374,6 +429,9 @@ function card(id, t) {
   const running = u && (u.active === "active" || u.active === "activating");
   const enabled = u && u.enabled === "enabled";
   const ctl = true;
+  if (cls === "active" && t.health?.ok === false) cls = t.health.http_ok ? "warn" : "failed";
+  if (cls === "active" && (t.health?.partial || t.health?.http_partial ||
+      t.health?.http_ok === false || t.health?.offline || t.health?.resuming)) cls = "warn";
   const bad = (t.problems && t.problems.length) || t.looping;
   return `<div class="card ${bad ? "bad" : ""}">
     <div class="top"><span class="dot ${cls}"></span><span class="name">${esc(t.name)}</span>
@@ -386,7 +444,7 @@ function card(id, t) {
       <span>состояние</span><span>${esc(st)}</span>
       ${t.port && !t.url ? `<span>порт</span><span>127.0.0.1:${t.port}</span>` : ""}
       ${t.requires && t.requires.length ? `<span>зависит от</span><span>${t.requires.map(esc).join(", ")}</span>` : ""}
-      <span>задержка</span><span>${rtt}</span>
+      <span>проверка</span><span class="probe">${rtt}</span>
       ${probes ? `<span>выход</span><span title="${org || ""}">${ip}</span>` : ""}
       ${org ? `<span>сеть</span><span title="${org}">${org}</span>` : ""}
       ${t.source ? `<span>источник</span><span title="${esc(t.source)}">${esc(t.source)}</span>` : ""}
@@ -395,6 +453,7 @@ function card(id, t) {
       ${ctl ? `<span>аптайм</span><span>${running && u.since ? uptime(u.since) : "—"}${u && u.restarts ? ` <span class="warn">· рестартов ${u.restarts}</span>` : ""}</span>` : ""}
     </div>
     ${wrapHtml(t)}${bridgeHtml(t)}
+    ${statsHtml(t)}
     <div class="actions">
       ${ctl ? (running ? `<button onclick="act(${jsa(id)},'stop')">■ Стоп</button>`
         : u && u.loaded ? `<button onclick="act(${jsa(id)},'start')">▶ Старт</button>`

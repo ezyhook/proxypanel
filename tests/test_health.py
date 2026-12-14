@@ -21,6 +21,9 @@ def health_setup(app, monkeypatch):
     monkeypatch.setattr(app, "load_config", lambda: cfg)
     monkeypatch.setattr(app, "units_status", units_status)
     monkeypatch.setattr(app, "probe", probe)
+    monkeypatch.setattr(app, "USER_TOUCH", {})
+    monkeypatch.setattr(app, "_STATS", {})
+    monkeypatch.setattr(app, "_BACKOFF", {})
     monkeypatch.setattr(app, "HEALTH", {})
     monkeypatch.setattr(app, "HSTATE", {})
     monkeypatch.setattr(app, "_FORCE_IP", set())
@@ -185,7 +188,11 @@ def test_resume_invalidates_health_and_keeps_confirmed_outage(app, health_setup,
     assert asyncio.run(app.health_cycle()) == app._RESUME_AT + cfg["health"]["resume_grace"]
     assert not calls
 
-    monkeypatch.setattr(app, "_RESUME_AT", time.monotonic() - 10)
+    async def route():
+        return True
+
+    monkeypatch.setattr(app, "has_default_route", route)
+    monkeypatch.setattr(app, "_RESUME_AT", time.monotonic() - cfg["health"]["resume_grace"] - 1)
     assert asyncio.run(app.health_cycle()) is None
     assert calls == [1081]
     assert app.HEALTH["a"]["ok"] is True
@@ -220,3 +227,75 @@ def test_resume_clock_unavailable(app, health_setup, monkeypatch):
     monkeypatch.setattr(app, "suspend_offset", lambda: None)
     app.observe_resume()
     assert app._RESUME_AT is None
+
+
+def test_resume_waits_for_route_before_probing(app, health_setup, monkeypatch):
+    _, state, calls = health_setup
+    state["since_monotonic"] = time.monotonic() - 60
+    monkeypatch.setattr(app, "_RESUME_AT", time.monotonic() - 30)
+    app.HEALTH["a"] = {"ok": None, "resuming": True}
+    online = False
+
+    async def route():
+        return online
+
+    monkeypatch.setattr(app, "has_default_route", route)
+    assert asyncio.run(app.health_cycle()) is not None
+    assert not calls and app.HEALTH["a"]["offline"]
+    online = True
+    asyncio.run(app.health_cycle())
+    assert calls == [1081]
+
+
+def test_backoff_is_local_and_manual_bypasses(app, health_setup, monkeypatch):
+    cfg, state, calls = health_setup
+    state["since_monotonic"] = time.monotonic() - 20
+    cfg["notify"]["fail_threshold"] = 10
+    cfg["health"]["check_default_route"] = False
+
+    async def fail(*args):
+        calls.append(args[0])
+        return {"ok": False, "checked_at": time.time()}
+
+    monkeypatch.setattr(app, "probe", fail)
+    for _ in range(4):
+        asyncio.run(app.health_cycle())
+    assert len(calls) == 3 and "a" in app._BACKOFF
+    app.kick("a", immediate=True)
+    asyncio.run(app.health_cycle())
+    assert len(calls) == 4 and "a" not in app._BACKOFF
+    assert app.health_stats("a")["samples"] == 3
+    asyncio.run(app.health_cycle())
+    assert "a" in app._BACKOFF
+    app.reset_delays()
+    assert not app._BACKOFF and app.HSTATE["a"]["fails"] == 0
+
+
+def test_dns_log_requires_matching_host_and_pid(app, monkeypatch):
+    async def run(*args, **kwargs):
+        assert "_PID=42" in args and "pp-a.service" in args and "--since=@1234.000000" in args
+        return 0, "dial: lookup check.test. on 2001:db8::1: read udp: i/o timeout", ""
+
+    monkeypatch.setattr(app, "run", run)
+    for host, expected in (("other.test", "timeout"), ("check.test", "dns")):
+        result = {"ok": False, "error_kind": "timeout", "failures": [{"host": host, "kind": "timeout"}]}
+        asyncio.run(app.correlate_dns("pp-a.service", 42, 1234, result))
+        assert result["error_kind"] == expected
+        assert "2001:db8" not in str(result)
+
+
+def test_route_change_during_probe_discards_failures(app, health_setup, monkeypatch):
+    cfg, state, _ = health_setup
+    state["since_monotonic"] = time.monotonic() - 20
+    cfg["health"]["check_default_route"] = False
+    routes = iter([("eth0",), ("wlan0",)])
+    monkeypatch.setattr(app, "route_signature", lambda: next(routes))
+
+    async def probe(*args):
+        return {"ok": False}
+
+    monkeypatch.setattr(app, "probe", probe)
+    assert asyncio.run(app.health_cycle()) is not None
+    assert "a" not in app.HEALTH
+    assert "a" not in app.HSTATE
+    assert "a" in app._FORCE_IP

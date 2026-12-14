@@ -31,12 +31,13 @@ CLI:
 """
 from __future__ import annotations
 
-__version__ = "0.9.1"
+__version__ = "0.10.0"
 
 import asyncio
 import collections
 import copy
 import hashlib
+import ipaddress
 import json
 import os
 import platform
@@ -76,6 +77,7 @@ SECRET_FILE = CONF_DIR / ".clash_secret"
 SINGBOX_JSON = CONF_DIR / "singbox.json"
 STATE_FILE = CONF_DIR / "state.json"
 APPLY_PENDING_FILE = CONF_DIR / ".apply-pending.json"
+RECOVERY_FILE = CONF_DIR / ".recovery.json"
 UNIT_DIR = Path(os.environ.get("PP_UNIT_DIR", HOME / ".config/systemd/user"))
 APPS_DIR = Path(os.environ.get("PP_APPS_DIR", HOME / ".local/share/applications"))
 ENV_DIR = RUN_DIR / "env"            # для pp-run: порты каждого туннеля
@@ -119,6 +121,8 @@ CLI_MODE = False
 COMP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
+RECOVERY_DEFAULTS = {"enabled": False, "fail_threshold": 4, "cooldown": 300, "max_attempts": 3, "window": 3600}
+
 DEFAULTS: dict[str, Any] = {
     "panel": {"listen": "127.0.0.1", "port": 8800},
     "singbox": {  # комбинатор: единый вход + автовыбор. Опция, по умолчанию выключен
@@ -137,8 +141,12 @@ DEFAULTS: dict[str, Any] = {
     "health": {
         "interval": 30,
         "ip_interval": 300,
+        "min_success": 1,
+        "adaptive": True,
+        "slow_ms": 1500,
+        "recovery": RECOVERY_DEFAULTS,
         "startup_grace": 10,  # не проверять только что запущенный туннель
-        "resume_grace": 5,  # дать сети восстановиться после сна
+        "resume_grace": 15,  # дать сети восстановиться после сна
         "check_default_route": True,
         "timeout": 8,
         "url": "https://www.gstatic.com/generate_204",
@@ -434,6 +442,13 @@ def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
             raise ConfigError(f"{owner}: порт {port} уже занят ({ports[port]})")
         ports[port] = owner
 
+    h = cfg["health"]
+    if not isinstance(h, dict):
+        raise ConfigError("health — словарь")
+    if "urls" not in h:
+        h["urls"] = [h["url"]]
+        if "url" not in raw.get("health", {}):
+            h["urls"].append("https://cp.cloudflare.com/generate_204")
     _validate_settings(cfg)
     take_port(cfg["panel"]["port"], "панель")
     if not isinstance(tunnels, dict) or not isinstance(groups, dict):
@@ -533,6 +548,12 @@ def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
             if t["socks"] and t.get("port") is None:
                 raise ConfigError(f"туннель {name}: socks: true требует port")
         t["exit"] = bool(t["socks"])
+        base = cfg["health"]["recovery"] if t["exit"] else RECOVERY_DEFAULTS
+        t["recovery"] = validate_recovery(name, t.get("recovery", {}), t["exit"], base)
+        if not isinstance(t.get("reject_blocked", False), bool) or (
+            t.get("reject_blocked") and (not native or t.get("via") or "endpoint" not in t)
+        ):
+            raise ConfigError(f"туннель {name}: reject_blocked — bool для native endpoint без via")
         hp = t.get("http_port")
         if hp is not None:
             if not t["exit"]:
@@ -738,6 +759,22 @@ def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
     return cfg
 
 
+def validate_recovery(name: str, raw: Any, has_exit: bool, base: dict = RECOVERY_DEFAULTS) -> dict:
+    if not isinstance(raw, dict) or set(raw) - RECOVERY_DEFAULTS.keys():
+        raise ConfigError(f"туннель {name}: recovery — словарь известных параметров")
+    policy = {**base, **raw}
+    if not isinstance(policy["enabled"], bool) or (policy["enabled"] and not has_exit):
+        raise ConfigError(f"туннель {name}: recovery.enabled — bool, требуется SOCKS-выход")
+    for key, lo, hi in (("fail_threshold", 2, 20), ("cooldown", 60, 86400),
+                        ("max_attempts", 1, 10), ("window", 300, 86400)):
+        value = policy[key]
+        if type(value) is not int or not lo <= value <= hi:
+            raise ConfigError(f"туннель {name}: recovery.{key} — целое число {lo}…{hi}")
+    if policy["cooldown"] > policy["window"]:
+        raise ConfigError(f"туннель {name}: recovery.cooldown не больше recovery.window")
+    return policy
+
+
 def _validate_settings(cfg: dict) -> None:
     """Числовые и служебные настройки: ошибки здесь иначе всплывали бы позже как 500."""
     def num(path: str, lo: float, hi: float, integer: bool = False) -> None:
@@ -746,6 +783,27 @@ def _validate_settings(cfg: dict) -> None:
         ok = not isinstance(v, bool) and isinstance(v, int if integer else (int, float)) and lo <= v <= hi
         if not ok:
             raise ConfigError(f"{path}: ожидается {'целое ' if integer else ''}число {lo:g}…{hi:g}, а не {v!r}")
+    h = cfg["health"]
+    urls = h["urls"]
+    if not isinstance(urls, list) or not 1 <= len(urls) <= 5:
+        raise ConfigError("health.urls: список из 1…5 адресов")
+    for url in [*urls, h["ip_url"]]:
+        try:
+            if not isinstance(url, str) or any(c.isspace() for c in url):
+                raise ValueError
+            target = urlsplit(url)
+            if (target.scheme not in ("http", "https") or not target.hostname or target.username is not None
+                    or target.fragment or target.port == 0):
+                raise ValueError
+        except ValueError:
+            raise ConfigError("health.urls / ip_url: нужен HTTP(S) URL без логина и фрагмента") from None
+    if len(set(urls)) != len(urls):
+        raise ConfigError("health.urls: повторяющиеся адреса")
+    num("health.min_success", 1, len(urls), integer=True)
+    num("health.slow_ms", 1, 120000, integer=True)
+    if not isinstance(h["adaptive"], bool):
+        raise ConfigError("health.adaptive: ожидается true или false")
+    h["recovery"] = validate_recovery("health", h["recovery"], True)
     num("health.interval", 3, 86400)
     num("health.ip_interval", 10, 86400 * 7)
     num("health.timeout", 1, 120)
@@ -1012,6 +1070,12 @@ def build_native(name: str, t: dict, cfg: dict) -> dict:
         "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": t["port"]}],
         "route": {"final": "out", "default_domain_resolver": "local"},
     }
+    if t.get("reject_blocked"):
+        # Только для явно выбранного endpoint, уже использующего локальный DNS.
+        conf["route"]["rules"] = [
+            {"action": "resolve", "server": "local"},
+            {"ip_cidr": ["0.0.0.0/32", "127.0.0.0/8", "::/128", "::1/128"], "action": "reject"},
+        ]
     if t.get("http_port"):
         conf["inbounds"].append({"type": "http", "tag": "in-http", "listen": "127.0.0.1",
                                  "listen_port": t["http_port"]})
@@ -1229,7 +1293,7 @@ def secure_dirs() -> None:
         d.mkdir(parents=True, mode=0o700, exist_ok=True)
         d.chmod(0o700)
     # Только известные файлы панели, не пользовательские конфиги/внешние ссылки.
-    for path in (CONF_FILE, CONF_FILE.with_suffix(".yaml.bak"), SECRET_FILE, SINGBOX_JSON, STATE_FILE):
+    for path in (CONF_FILE, CONF_FILE.with_suffix(".yaml.bak"), SECRET_FILE, SINGBOX_JSON, STATE_FILE, RECOVERY_FILE):
         if not path.is_symlink() and path.is_file() and stat.S_IMODE(path.stat().st_mode) != 0o600:
             write_if_changed(path, path.read_bytes(), 0o600)
 
@@ -1906,6 +1970,8 @@ _KICK: asyncio.Event | None = None
 IP_FIELDS = ("ip", "country", "city", "org")
 _SUSPEND_OFFSET: float | None = None
 _RESUME_AT: float | None = None
+_RECOVERY_FAILURES: dict[str, tuple[tuple, int]] = {}
+_RECOVERY_WARNED: set[str] = set()
 
 
 def kick(*names: str, immediate: bool = False) -> None:
@@ -1940,26 +2006,25 @@ def observe_resume() -> None:
             cached = {k: result[k] for k in (*IP_FIELDS, "ip_at") if k in result}
             HEALTH[name] = {**cached, "ok": None, "resuming": True}
             _FORCE_IP.add(name)
-    for state in HSTATE.values():
-        state["fails"] = 0  # уже объявленную аварию не считаем устранённой до успешной проверки
+    reset_delays()
     kick()
 
 
 async def resume_watch() -> None:
+    previous = route_signature()
     while True:
         observe_resume()
+        signature = route_signature()
+        if signature != previous:
+            previous = signature
+            reset_delays()
+            kick()
         await asyncio.sleep(2)
 
 
 async def probe(port: int, h: dict, with_ip: bool, http_port: int | None = None) -> dict:
-    # Жёсткий таймаут: SOCKS-рукопожатие в httpcore читается без таймаута, и туннель,
-    # который принял соединение, но молчит (мёртвый WireGuard), подвесил бы весь цикл проверок.
-    limit = float(h["timeout"]) * (2 if with_ip else 1) + 2
-    try:
-        return await asyncio.wait_for(_probe(port, h, with_ip, http_port), limit + (h["timeout"] if http_port else 0))
-    except asyncio.TimeoutError:
-        return {"checked_at": time.time(), "ok": False,
-                "error": f"таймаут {limit:.0f} с: туннель принял соединение, но не отвечает"}
+    # На каждом запросе свой жёсткий лимит, включая SOCKS-рукопожатие и внешний IP.
+    return await _probe(port, h, with_ip, http_port)
 
 
 @lru_cache(maxsize=1)
@@ -1975,33 +2040,124 @@ def probe_tls_context() -> ssl.SSLContext:
     return _load_probe_tls(cafile, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
 
 
-async def _probe(port: int, h: dict, with_ip: bool, http_port: int | None = None) -> dict:
-    r: dict[str, Any] = {"checked_at": time.time()}
-    try:
-        async with httpx.AsyncClient(proxy=f"socks5h://127.0.0.1:{port}", timeout=h["timeout"],
-                                     trust_env=False, verify=probe_tls_context()) as c:
-            t0 = time.perf_counter()
-            resp = await c.get(h["url"])
-            r["rtt_ms"] = round((time.perf_counter() - t0) * 1000)
-            r["ok"] = resp.status_code < 400
-            if with_ip:
-                # сервис IP мог ответить 429/HTML — это не повод считать туннель упавшим
-                try:
-                    j = (await c.get(h["ip_url"], headers={"Accept": "application/json"})).json()
-                    if isinstance(j, dict):
-                        r.update({k: j.get(k) for k in IP_FIELDS})
-                except Exception as e:
-                    r["ip_error"] = f"{type(e).__name__}: {e}"[:200]
-    except Exception as e:
-        r.update(ok=False, error=f"{type(e).__name__}: {e}"[:300])
-    if http_port:  # отдельный HTTP-вход (мост / [http] wireproxy / http hysteria)
+def probe_error(exc: Exception, protocol: str) -> tuple[str, str]:
+    """Обычный таймаут не доказывает сбой DNS. Не включаем URL или ответ сервера в журнал."""
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, socket.gaierror):
+            return "dns", "ошибка DNS"
+        if isinstance(cause, ssl.SSLError):
+            return "tls", "ошибка TLS"
+        cause = cause.__cause__
+    if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
+        return "timeout", "истекло время ожидания"
+    if isinstance(exc, httpx.ProxyError):
+        return protocol, "ошибка прокси"
+    if isinstance(exc, httpx.ConnectError):
+        return "connect", "ошибка соединения"
+    return "client", type(exc).__name__
+
+
+async def check_endpoints(client: httpx.AsyncClient, h: dict, protocol: str) -> dict:
+    urls = h.get("urls") or [h["url"]]
+    minimum = h.get("min_success", 1)
+    passed = 0
+    failures = []
+    rtt = None
+    for url in urls:
+        target = urlsplit(url)
+        start = time.perf_counter()
         try:
-            async with httpx.AsyncClient(proxy=f"http://127.0.0.1:{http_port}", timeout=h["timeout"],
-                                         trust_env=False, verify=probe_tls_context()) as c:
-                r["http_ok"] = (await c.get(h["url"])).status_code < 400
-        except Exception as e:
-            r.update(http_ok=False, http_error=f"{type(e).__name__}: {e}"[:200])
-    return r
+            # Включает SOCKS handshake, на который не всегда распространяется timeout HTTPX.
+            resp = await asyncio.wait_for(client.get(url), h["timeout"])
+            elapsed = round((time.perf_counter() - start) * 1000)
+            code = resp.status_code
+            valid = 200 <= code < 300
+            if target.path.endswith("/generate_204"):
+                valid = code == 204
+            elif target.hostname == "www.apple.com" and target.path == "/library/test/success.html":
+                valid = code == 200 and "<title>success</title>" in resp.text.lower()
+            if valid:
+                passed += 1
+                rtt = elapsed if rtt is None else min(rtt, elapsed)
+                if passed >= minimum:
+                    break
+                continue
+            kind, message = "status", f"неожиданный ответ HTTP {code}"
+        except Exception as exc:
+            kind, message = probe_error(exc, protocol)
+        failures.append({"host": target.hostname, "kind": kind, "message": message})
+
+    result = {"ok": passed >= minimum, "passed": passed, "failures": failures}
+    if result["ok"]:
+        result.update(rtt_ms=rtt, partial=bool(failures), slow=rtt > h.get("slow_ms", 1500))
+    else:
+        kinds = {e["kind"] for e in failures}
+        reason = " · ".join(f"{e['host']} — {e['message']}" for e in failures)
+        result.update(error_kind=next(iter(kinds)) if len(kinds) == 1 else "mixed",
+                      error=f"{protocol.upper()} · {reason}"[:300])
+    return result
+
+
+async def check_proxy(port: int, h: dict, protocol: str, with_ip: bool = False) -> dict:
+    scheme = "socks5h" if protocol == "socks" else "http"
+    async with httpx.AsyncClient(proxy=f"{scheme}://127.0.0.1:{port}", timeout=h["timeout"],
+                                 trust_env=False, verify=probe_tls_context()) as client:
+        result = await check_endpoints(client, h, protocol)
+        if result["ok"] and with_ip:
+            try:
+                response = await asyncio.wait_for(
+                    client.get(h["ip_url"], headers={"Accept": "application/json"}), h["timeout"])
+                if response.status_code != 200:
+                    raise ValueError("IP status")
+                data = response.json()
+                ip = data.get("ip") if isinstance(data, dict) else None
+                if not isinstance(ip, str):
+                    raise ValueError("IP missing")
+                ipaddress.ip_address(ip)
+                result.update({k: data.get(k) for k in IP_FIELDS})
+            except Exception as exc:
+                result["ip_error"] = probe_error(exc, protocol)[1]
+        return result
+
+
+async def _probe(port: int, h: dict, with_ip: bool, http_port: int | None = None) -> dict:
+    async def check(p: int, protocol: str) -> dict:
+        try:
+            return await check_proxy(p, h, protocol, protocol == "socks" and with_ip)
+        except Exception as exc:
+            kind, message = probe_error(exc, protocol)
+            return {"ok": False, "error_kind": kind, "error": message}
+
+    if http_port:
+        socks, http = await asyncio.gather(check(port, "socks"), check(http_port, "http"))
+        socks.update({f"http_{k}": v for k, v in http.items()})
+    else:
+        socks = await check(port, "socks")
+    return {**socks, "checked_at": time.time()}
+
+
+async def correlate_dns(unit: str, pid: int, since: float, result: dict) -> None:
+    """Wireproxy может вернуть SOCKS-таймаут, а точный сбой DNS записать только в журнал."""
+    if not pid or not result.get("failures"):
+        return
+    rc, out, _ = await run("journalctl", "--user", "-b", "-u", unit, f"_PID={pid}",
+                           f"--since=@{since:.6f}", "--no-pager", "-n", "40", "-o", "cat",
+                           "--grep=lookup .* (on .*: .*timeout|.*no such host|.*server misbehaving)",
+                           timeout=2)
+    if rc:
+        return
+    hosts = {match.lower().rstrip(".") for match in re.findall(r"\blookup ([^\s:]+)", out)}
+    for prefix in ("", "http_"):
+        matched = False
+        errors = result.get(prefix + "failures", [])
+        for e in errors:
+            if e["host"].rstrip(".") in hosts and e["kind"] in {"timeout", "connect", "socks", "http"}:
+                e.update(kind="dns", message="ошибка DNS в журнале клиента")
+                matched = True
+        if matched and result.get(prefix + "ok") is False:
+            result[prefix + "error_kind"] = "dns" if all(e["kind"] == "dns" for e in errors) else "mixed"
+            result[prefix + "error"] = "DNS · " + result.get(prefix + "error", "")
 
 
 async def has_default_route() -> bool | None:
@@ -2054,10 +2210,246 @@ def health_transition(cfg: dict, n: str, r: dict, prev: dict) -> None:
         st.update(fails=0, down=False)
 
 
+# Пять минут на столбец данных. Не записываем историю адресов на диск.
+_STATS: dict[str, dict] = {}
+_BACKOFF: dict[str, tuple[tuple, float]] = {}
+
+
+def retry_delay(failures: int, interval: float) -> float:
+    return max(interval, 300 if failures >= 11 else 120 if failures >= 6 else 60 if failures >= 3 else 0)
+
+
+def record_probe(name: str, result: dict, manual: bool) -> None:
+    stats = _STATS.setdefault(name, {})
+    if result.get("ok") is None:
+        stats.pop("failed_since", None)
+        return
+    now = int(time.time())
+    if result["ok"]:
+        stats["last_ok"] = now
+        stats.pop("failed_since", None)
+        if result.get("ip") and not result.get("ip_error"):
+            ips = stats.setdefault("ips", collections.deque(maxlen=8))
+            if not ips or ips[-1][1] != result["ip"]:
+                ips.append((now, result["ip"]))
+    else:
+        stats.setdefault("failed_since", time.monotonic())
+        stats["last_error"] = result.get("error")
+    if manual:
+        return
+    bucket = now // 300
+    bins = stats.setdefault("bins", collections.deque(maxlen=288))
+    if not bins or bins[-1][0] != bucket:
+        bins.append([bucket, 0, 0, 0])
+    row = bins[-1]
+    row[1] += 1
+    if result["ok"]:
+        row[2] += 1
+        row[3] += result.get("rtt_ms", 0)
+
+
+def health_stats(name: str) -> dict:
+    now = time.time()
+    stats = _STATS.get(name, {})
+    total = passed = 0
+    series = [[0, 0, 0] for _ in range(48)]
+    for stamp, count, ok, rtt in stats.get("bins", ()):
+        age = int(now // 300) - stamp
+        if 0 <= age < 288:
+            total += count
+            passed += ok
+            slot = series[47 - age // 6]
+            slot[0] += count
+            slot[1] += ok
+            slot[2] += rtt
+    since = stats.get("failed_since")
+    return {
+        "samples": total, "passed": passed,
+        "success_pct": round(100 * passed / total, 1) if total else None,
+        "series": [round(ms / ok) if ok else -1 if count else None for count, ok, ms in series],
+        "last_ok": stats.get("last_ok"), "last_error": stats.get("last_error"),
+        "outage_s": int(time.monotonic() - since) if since is not None else None,
+        "failures": HSTATE.get(name, {}).get("fails", 0),
+        "ips": [entry for entry in stats.get("ips", ()) if entry[0] > now - 86400],
+        "recoveries": sum(ts > now - 86400 for ts in stats.get("recoveries", ())),
+    }
+
+
+def route_signature() -> tuple:
+    """Изменения интерфейса/шлюза Linux без пробных запросов в интернет."""
+    routes = []
+    for path, dest, fields in (("/proc/net/route", "00000000", (0, 2, 6)),
+                                ("/proc/net/ipv6_route", "0" * 32, (4, 5, 9))):
+        try:
+            lines = Path(path).read_text().splitlines()
+        except (OSError, UnicodeError):
+            continue
+        for line in lines:
+            cols = line.split()
+            if len(cols) >= 10 and (cols[1] == dest if fields[0] == 0 else cols[:2] == [dest, "00"]):
+                routes.append(tuple(cols[i] for i in fields))
+    return tuple(sorted(routes))
+
+
+def reset_delays() -> None:
+    _BACKOFF.clear()
+    _RECOVERY_FAILURES.clear()
+    for state in HSTATE.values():
+        state["fails"] = 0
+    for stats in _STATS.values():
+        stats.pop("failed_since", None)
+
+
+def recovery_group(cfg: dict, name: str) -> set[str]:
+    """Не трогаем туннель, если остановлена одна из зависимостей или вспомогательная служба."""
+    units = set()
+
+    def add(n: str) -> None:
+        t = cfg["tunnels"][n]
+        if unit_of(n) in units:
+            return
+        units.add(unit_of(n))
+        if t.get("_obfs_port"):
+            units.add(obfs_unit(n))
+        if t.get("_http_mode") == "bridge":
+            units.add(http_unit(n))
+        if t.get("via") in cfg["tunnels"]:
+            add(t["via"])
+        elif t.get("_via_unit"):
+            units.add(t["_via_unit"])
+        for dep in t["requires"]:
+            add(dep)
+
+    add(name)
+    return units
+
+
+def transport_failure(result: dict) -> bool:
+    # Не рестартуем при недоступности одной цели, ответе HTTP, ошибке сертификата или программы.
+    errors = result.get("failures", [])
+    return (not result.get("passed") and not result.get("http_passed")
+            and len({e["host"].rstrip(".").lower() for e in errors}) >= 2
+            and all(e["kind"] in {"dns", "timeout", "connect", "socks", "http"}
+                    for e in errors + result.get("http_failures", [])))
+
+
+def reserve_recovery(name: str, policy: dict) -> str:
+    """Сохраняем попытку до systemctl; лимит переживает рестарт панели."""
+    try:
+        history = json.loads(RECOVERY_FILE.read_text())
+    except FileNotFoundError:
+        history = {}
+    if not isinstance(history, dict) or any(
+        not isinstance(v, list) or any(type(ts) is not int or ts < 0 for ts in v) for v in history.values()
+    ):
+        raise RuntimeError("некорректная история recovery")
+    now = int(time.time())
+    history = {n: [ts for ts in stamps if ts > now - 86400] for n, stamps in history.items()}
+    stamps = history.get(name, [])
+    if stamps and now - max(stamps) < policy["cooldown"]:
+        return "cooldown"
+    if sum(ts > now - policy["window"] for ts in stamps) >= policy["max_attempts"]:
+        return "limit"
+    history[name] = [*stamps, now]
+    write_if_changed(RECOVERY_FILE, json.dumps(history), 0o600)
+    return "allowed"
+
+
+def recovery_identity(state: dict) -> tuple:
+    return state.get("pid"), state.get("since_monotonic")
+
+
+async def recovery_cycle(cfg: dict, states: dict, results: dict, manual: set, generation, route) -> None:
+    if not any(t["recovery"]["enabled"] for t in cfg["tunnels"].values()):
+        _RECOVERY_FAILURES.clear()
+        return
+    active = {n for n, t in cfg["tunnels"].items()
+              if t["exit"] and states.get(unit_of(n), {}).get("active") == "active"}
+    if (len(active) > 1 and active.intersection(results)
+            and not any(results.get(n, {}).get("ok") for n in active)):
+        _RECOVERY_FAILURES.clear()
+        return
+    for name in set(_RECOVERY_FAILURES) - cfg["tunnels"].keys():
+        _RECOVERY_FAILURES.pop(name, None)
+        _RECOVERY_WARNED.discard(name)
+    for name, tunnel in cfg["tunnels"].items():
+        policy = tunnel.get("recovery", RECOVERY_DEFAULTS)
+        unit = unit_of(name)
+        state, result = states.get(unit, {}), results.get(name, {})
+        identity = recovery_identity(state)
+        if (name not in results and name in _BACKOFF and policy["enabled"]
+                and state.get("active") == "active" and _BACKOFF[name][0] == identity):
+            continue
+        if (not policy["enabled"] or not transport_failure(result) or name in manual or route is not True
+                or result.get("ok") is not False or result.get("http_ok") is True
+                or state.get("active") != "active" or not identity[0] or not identity[1]
+                or time.monotonic() - identity[1] < cfg["health"]["startup_grace"]
+                or (generation is not None and time.monotonic() - generation < cfg["health"]["resume_grace"])
+                or time.time() - USER_TOUCH.get(unit, 0) < 20):
+            _RECOVERY_FAILURES.pop(name, None)
+            _RECOVERY_WARNED.discard(name)
+            continue
+        previous, count = _RECOVERY_FAILURES.get(name, (identity, 0))
+        count = count + 1 if previous == identity else 1
+        _RECOVERY_FAILURES[name] = (identity, count)
+        if count < policy["fail_threshold"] or APPLY_LOCK.locked() or pending_apply():
+            continue
+        # Не перезапускаем уже сменившийся/остановленный процесс и не применяем старый конфиг.
+        async with APPLY_LOCK:
+            affected = recovery_group(cfg, name)
+            consumers = {unit_of(other) for other in cfg["tunnels"]
+                         if other != name and unit in recovery_group(cfg, other)}
+            if any(HEALTH.get(dep, {}).get("ok") is not True for dep, t in cfg["tunnels"].items()
+                   if dep != name and t["exit"] and unit_of(dep) in affected):
+                continue
+            if await has_default_route() is not True:
+                _RECOVERY_FAILURES.pop(name, None)
+                continue
+            latest = await units_status(sorted(affected | consumers))
+            observe_resume()
+            if (generation != _RESUME_AT or pending_apply() or load_config() != cfg
+                    or name in _MANUAL_CHECK or name not in _RECOVERY_FAILURES
+                    or any(latest.get(u, {}).get("active") not in {"inactive", "failed"} for u in consumers)
+                    or recovery_identity(latest.get(unit, {})) != identity
+                    or any(latest.get(u, {}).get("active") != "active"
+                           or time.time() - USER_TOUCH.get(u, 0) < 20 for u in affected)):
+                _RECOVERY_FAILURES.pop(name, None)
+                continue
+            try:
+                decision = reserve_recovery(name, policy)
+            except (OSError, ValueError, RuntimeError) as e:
+                if name not in _RECOVERY_WARNED:
+                    event("warn", name, f"recovery: история недоступна, перезапуск запрещён: {e}")
+                    _RECOVERY_WARNED.add(name)
+                continue
+            if decision == "limit":
+                if name not in _RECOVERY_WARNED:
+                    event("warn", name, "recovery: исчерпан лимит перезапусков", kind="down", key=f"recovery:{name}")
+                    _RECOVERY_WARNED.add(name)
+                continue
+            if decision != "allowed":
+                continue
+            _RECOVERY_WARNED.discard(name)
+            _RECOVERY_FAILURES.pop(name, None)
+            touch(unit)
+            event("warn", name, f"recovery: пробую перезапуск после {count} ошибок")
+            rc, out, err = await sctl("try-restart", unit)
+            if rc:
+                event("error", name, f"recovery: ошибка systemctl: {(err or out).strip() or rc}")
+            else:
+                _STATS.setdefault(name, {}).setdefault("recoveries", collections.deque(maxlen=1441)).append(time.time())
+                _BACKOFF.pop(name, None)
+                event("info", name, "recovery: systemd принял перезапуск, ждём проверки")
+                HEALTH[name] = {"ok": None, "starting": True}
+                kick(name)
+            return  # не более одной попытки за цикл
+
+
 async def health_cycle() -> float | None:
     """Проверить готовые туннели; вернуть ближайший срок повторной проверки (monotonic)."""
     observe_resume()
     generation = _RESUME_AT
+    network = route_signature()
     cfg = load_config()
     h = cfg["health"]
     targets: dict[str, tuple[str, int]] = {}  # name -> (unit, SOCKS-порт)
@@ -2069,18 +2461,27 @@ async def health_cycle() -> float | None:
                 http_ports[n] = t["_http_port"]
     if cfg["singbox"]["enabled"]:
         targets[ENTRY] = (SINGBOX_UNIT, cfg["singbox"]["port"])
-    st = await units_status(sorted({u for u, _ in targets.values()}))
+    for cache in (_STATS, _BACKOFF, HEALTH, HSTATE):
+        for stale in cache.keys() - targets.keys():
+            cache.pop(stale)
+    st = await units_status(sorted(all_units(cfg)))
     now = time.time()
     mono_now = time.monotonic()
     manual = _MANUAL_CHECK.copy()
     _MANUAL_CHECK.difference_update(manual)
     next_ready: float | None = None
     jobs: dict[str, tuple[Any, bool]] = {}
+    wait_route = (generation is not None and h["check_default_route"]
+                  and mono_now >= generation + h["resume_grace"]
+                  and any(n not in manual and HEALTH.get(n, {}).get("resuming") for n in targets)
+                  and await has_default_route() is False)
     for n, (unit, port) in targets.items():
         state = st.get(unit, {})
         if state.get("active") != "active":
             HEALTH[n] = {"ok": None, "checked_at": now}
             HSTATE.pop(n, None)
+            _BACKOFF.pop(n, None)
+            record_probe(n, HEALTH[n], False)
             continue
         started = state.get("since_monotonic")
         if n not in manual and h["startup_grace"] > 0 and started is not None and 0 < started <= mono_now:
@@ -2098,21 +2499,44 @@ async def health_cycle() -> float | None:
             next_ready = ready if next_ready is None else min(next_ready, ready)
             continue
         prev = HEALTH.get(n, {})
+        if wait_route and n not in manual and prev.get("resuming"):
+            HEALTH[n] = {**prev, "offline": True}
+            next_ready = min(next_ready or mono_now + 5, mono_now + 5)
+            continue
+        if n in _BACKOFF:
+            process, due = _BACKOFF[n]
+            if (h["adaptive"] and n not in manual and n not in _FORCE_IP
+                    and recovery_identity(state) == process and mono_now < due):
+                next_ready = min(next_ready or due, due)
+                continue
+            _BACKOFF.pop(n)
         need_ip = n in _FORCE_IP or "ip" not in prev or now - prev.get("ip_at", 0) >= h["ip_interval"]
         jobs[n] = (probe(port, h, need_ip, http_ports.get(n)), need_ip)
     _FORCE_IP.difference_update(jobs)
     results = await asyncio.gather(*(j[0] for j in jobs.values()))
-    # Проверяем локальные маршруты только при ошибках, без внешнего контрольного запроса.
-    no_route = False
-    if h["check_default_route"] and any(r.get("ok") is False for r in results):
-        no_route = await has_default_route() is False
+    by_name = dict(zip(jobs, results, strict=True))
+    await asyncio.gather(*(correlate_dns(unit_of(n), st[unit_of(n)].get("pid"), now, result)
+                           for n, result in by_name.items() if n != ENTRY and result.get("ok") is False
+                           and client_kind(cfg["tunnels"][n]) in WIREPROXY_KINDS))
+    # Не используем прямые внешние запросы для проверки маршрута.
+    route = None
+    recovery_enabled = any(t.get("recovery", {}).get("enabled") for t in cfg["tunnels"].values())
+    if (h["check_default_route"] or recovery_enabled) and any(r.get("ok") is False for r in results):
+        route = await has_default_route()
+    no_route = h["check_default_route"] and route is False
     observe_resume()
-    if generation != _RESUME_AT:
-        # Запрос начат до сна: не публикуем его результат и не считаем ошибку.
+    if generation != _RESUME_AT or network != route_signature():
+        # Запрос начат до сна или смены маршрута. Результат устарел.
+        reset_delays()
         _FORCE_IP.update(jobs)
         _MANUAL_CHECK.update(manual.intersection(jobs))
         return time.monotonic()
     for (n, (_, need_ip)), r in zip(jobs.items(), results, strict=True):
+        if n in _MANUAL_CHECK or USER_TOUCH.get(targets[n][0], 0) > now:
+            # Пользователь уже запросил другую проверку или изменил состояние unit.
+            by_name.pop(n)
+            _RECOVERY_FAILURES.pop(n, None)
+            continue
         if no_route and r.get("ok") is False and r.get("http_ok") is not True:
             r.update(ok=None, offline=True)
         prev = HEALTH.get(n, {})
@@ -2123,7 +2547,14 @@ async def health_cycle() -> float | None:
                 if k in prev and k not in r:
                     r[k] = prev[k]
         health_transition(cfg, n, r, prev)
+        record_probe(n, r, n in manual)
+        if h["adaptive"] and r.get("ok") is False and n not in manual:
+            delay = retry_delay(HSTATE[n]["fails"], h["interval"])
+            if delay > h["interval"]:
+                _BACKOFF[n] = (recovery_identity(st[targets[n][0]]), time.monotonic() + delay)
+                r["retry_at"] = time.time() + delay
         HEALTH[n] = r
+    await recovery_cycle(cfg, st, by_name, manual, generation, route)
     return next_ready
 
 
@@ -2793,6 +3224,8 @@ async def state():
                  "masking": t["obfuscator"].get("masking", "AUTO")} if t.get("_obfs_port") else None,
         "unit": st.get(unit_of(n)),
         "health": HEALTH.get(n),
+        "stats": health_stats(n) if t["exit"] else None,
+        "recovery": t["recovery"]["enabled"],
         "problems": problems.get(n, []),
         "looping": loop_info(unit_of(n)) or loop_info(obfs_unit(n)) or loop_info(http_unit(n)),
     } for n, t in cfg["tunnels"].items()]
