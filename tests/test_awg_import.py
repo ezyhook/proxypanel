@@ -2,9 +2,10 @@
 import asyncio
 import json
 import os
+import socket
 import subprocess
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -182,6 +183,29 @@ def test_source_checksum(tmp_path):
     path.write_text("bad")
     with pytest.raises(RuntimeError, match="sha256"):
         asyncio.run(awg_build.build({}, "amd64", path, tmp_path / "box", None))
+
+
+def test_udp_associate_announces_actual_loopback_sender(monkeypatch):
+    async def run(relay):
+        reader, writer = asyncio.StreamReader(), Mock()
+        # Ответ SOCKS5 со служебным адресом 0.0.0.0. Клиент отправляет только на loopback.
+        reader.feed_data(bytes.fromhex("0500 05000001 00000000") + relay.getsockname()[1].to_bytes(2, "big"))
+        connect = AsyncMock(return_value=(reader, writer))
+        monkeypatch.setattr(asyncio, "open_connection", connect)
+        task = asyncio.create_task(awg_probe._exchange(1081, "10.77.0.1", False))
+        packet, sender = await asyncio.to_thread(relay.recvfrom, 4096)
+        connect.assert_awaited_once_with("127.0.0.1", 1081)
+        assert sender[0] == "127.0.0.1" and sender[1] > 0
+        writer.write.assert_called_with(bytes.fromhex("05030001 7f000001") + sender[1].to_bytes(2, "big"))
+        assert packet.startswith(bytes.fromhex("00000001 0a4d0001 0035"))
+        answer = bytes.fromhex("c00c 0001 0001 0000003c 0004 0a4d0001")
+        relay.sendto(packet[:12] + bytes.fromhex("8180 0001 0001") + packet[18:] + answer, sender)
+        await asyncio.wait_for(task, 2)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay:
+        relay.bind(("127.0.0.1", 0))
+        relay.settimeout(2)
+        asyncio.run(run(relay))
 
 
 @pytest.mark.skipif(not all(os.getenv(k) for k in ("PP_TEST_AWG_BOX", "PP_TEST_AWG_PEER")),

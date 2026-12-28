@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 
 MAX_CONF = 64 * 1024
+LOOPBACK = "127.0.0.1"
 ENGINE = "amnezia-box"
 LEGACY = "wireproxy-awg"
 _RANGE_FIELDS = ("content_padding_addition", "rekey_after_time", "rekey_timeout", "reject_after_time",
@@ -148,9 +149,9 @@ def parse(text: str) -> tuple[dict, str]:
 
 
 def config(endpoint: dict, dns: str, port: int, http_port: int | None, level: str) -> dict:
-    inbounds = [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": port}]
+    inbounds = [{"type": "mixed", "tag": "in", "listen": LOOPBACK, "listen_port": port}]
     if http_port:
-        inbounds.append({"type": "http", "tag": "in-http", "listen": "127.0.0.1", "listen_port": http_port})
+        inbounds.append({"type": "http", "tag": "in-http", "listen": LOOPBACK, "listen_port": http_port})
     versions = {ipaddress.ip_interface(a).version for a in endpoint["address"]}
     strategy = "prefer_ipv4" if len(versions) == 2 else "ipv4_only" if 4 in versions else "ipv6_only"
     return {
