@@ -299,3 +299,23 @@ def test_route_change_during_probe_discards_failures(app, health_setup, monkeypa
     assert "a" not in app.HEALTH
     assert "a" not in app.HSTATE
     assert "a" in app._FORCE_IP
+
+
+def test_awg_udp_failure_does_not_override_tcp(app, health_setup, monkeypatch):
+    cfg, state, calls = health_setup
+    state["since_monotonic"] -= 20
+    tunnel = cfg["tunnels"]["a"]
+    tunnel.update(kind="amnezia-box", native=True, _awg_dns="10.77.0.1")
+
+    async def check_udp(port, dns, timeout):
+        assert port == 1081 and dns == "10.77.0.1"
+        return {"udp": {"ok": True, "ms": 5}, "uot": {"ok": False, "error": "таймаут DNS"}}
+
+    monkeypatch.setattr(app.awg_probe, "check_udp", check_udp)
+    asyncio.run(app.health_cycle())
+    result = app.HEALTH["a"]
+    assert calls == [1081] and result["ok"] and result["udp"]["ok"] and not result["uot"]["ok"]
+    assert app.HSTATE["a"]["fails"] == 0
+    tunnel["udp_check"] = False
+    asyncio.run(app.health_cycle())
+    assert "uot" not in app.HEALTH["a"] and "udp" not in app.HEALTH["a"]

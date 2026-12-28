@@ -20,7 +20,8 @@ The UI and docs are in Russian.*
 - **Все популярные клиенты.** ssh/autossh, hysteria2, wireproxy и sing-box: vless, trojan,
   shadowsocks, tuic, wireguard… sing-box можно описать в YAML, загрузить объект из JSON
   или запустить свой полный конфиг.
-- **AmneziaWG.** Конфиг из клиента Amnezia подключается как есть, клиент — wireproxy-awg.
+- **AmneziaWG.** Загрузите `.conf` в панели без правки `proxies.yaml`. Для SOCKS5 с UDP и UoT v2
+  выберите amnezia-box. Существующие туннели wireproxy-awg продолжают работать.
 - **wg-obfuscator как обёртка** для WireGuard (wireproxy или sing-box). Панель сама
   поднимает обфускатор и направляет на него Endpoint.
 - **Цепочки «туннель через туннель»** (`via`) и **HTTP-прокси рядом с SOCKS** (`http_port`).
@@ -79,9 +80,10 @@ git clone https://github.com/ezyhook/proxypanel.git && cd proxypanel
 
 | Путь | Что |
 |---|---|
-| `~/main/bin/` | sing-box, hysteria, wireproxy, wireproxy-awg, wg-obfuscator (+ `*.old` для отката), `pp-run` |
+| `~/main/bin/` | sing-box, hysteria, wireproxy, wireproxy-awg, amnezia-box, wg-obfuscator (+ `*.old` для отката), `pp-run` |
 | `~/main/.config/proxypanel/proxies.yaml` | ваш конфиг (бэкап `.yaml.bak` при сохранении из панели) |
 | `~/main/.config/proxypanel/*.conf, *.yaml, *.json` | ваши конфиги клиентов (wireproxy, hysteria, sing-box…) |
+| `~/main/.config/proxypanel/awg.d/` | импортированные профили AmneziaWG и их настройки |
 | `~/main/.config/proxypanel/run/` | сгенерированное: скрипты, конфиги с подстановками, обфускаторы |
 | `~/main/.local/share/proxypanel/` | приложение и venv |
 | `~/.config/systemd/user/pp-*.service` | units (systemd читает их только отсюда) |
@@ -189,7 +191,30 @@ PSK проверяется при сохранении: нужно 44 симво
 У wireproxy `PresharedKey = …` пишется в `[Peer]` его конфига, как обычно. Панель этот
 ключ не трогает, в том числе с обёрткой wg-obfuscator.
 
-## AmneziaWG (`kind: amneziawg`)
+## AmneziaWG
+
+### Импорт через панель
+
+1. В клиенте Amnezia экспортируйте профиль в формате **AmneziaWG / awg-quick** (`.conf`).
+2. В разделе **Туннели** нажмите **+ Добавить AmneziaWG** и выберите или перетащите файл.
+3. Оставьте **amnezia-box** и автоматический выбор порта. Нажмите **Установить и запустить**
+   при первом запуске или **Добавить и запустить**, если компонент уже есть. Кнопка
+   **Только сохранить** записывает профиль до следующего применения конфигурации.
+4. Укажите в приложении SOCKS5-адрес с карточки этого туннеля. Для проверки нажмите
+   **⟳ Проверить**. Строки **UDP · DNS** и **UoT v2 · DNS** показывают время получения
+   DNS-ответа через туннель. Если приложению нужен UoT v2, важна вторая строка.
+
+Файл сохраняется в `~/main/.config/proxypanel/awg.d/`. Импорт и удаление не меняют
+`proxies.yaml`. Если уже работает туннель с этим ключом, сначала остановите его.
+Для существующего `kind: amneziawg` с явным портом и обычным файлом awg-quick
+можно установить amnezia-box в **Компонентах** и переключить движок прямо на карточке.
+
+[Amnezia Box](https://github.com/amnezia-vpn/amnezia-box) работает отдельным процессом
+без root и системного TUN. Если готовой сборки нет, панель скачает проверенные
+исходники и Go во временный каталог. Понадобятся интернет, несколько минут и около
+2 ГБ свободного места. [Формат, DNS и диагностика](docs/configuration.md#amneziawg).
+
+### Ранее настроенные туннели wireproxy-awg (`kind: amneziawg`)
 
 AmneziaWG — WireGuard со своей обфускацией: мусорные пакеты перед рукопожатием (`Jc`, `Jmin`,
 `Jmax`), случайные отступы (`S1`…`S4`), свои типы заголовков (`H1`…`H4`), сигнатурные пакеты
@@ -357,9 +382,9 @@ groups:
 
 ## Компоненты: обновления бинарников
 
-Раздел «Компоненты» (sing-box, hysteria, wireproxy, wireproxy-awg, wg-obfuscator) или CLI `app.py check | install NAME|all|missing | rollback NAME`.
-- **По требованию.** wireproxy-awg ставится `install all|missing` (и `install.sh`), только если
-  его запускает туннель из конфига или он уже установлен.
+Раздел «Компоненты» (sing-box, hysteria, wireproxy, wireproxy-awg, amnezia-box, wg-obfuscator) или CLI `app.py check | install NAME|all|missing | rollback NAME`.
+- **По требованию.** `install all|missing` и `install.sh` учитывают amnezia-box и wireproxy-awg,
+  только когда соответствующий клиент уже установлен или используется туннелем.
 - **Как ставится.** Скачивание с GitHub, проверка sha256 (у wg-obfuscator сумм нет, будет
   предупреждение при ручной установке; автообновление без контрольной суммы запрещено),
   ограничение размера бинарника 300 МиБ, успешный пробный запуск и атомарная замена
@@ -501,10 +526,17 @@ ruff check . && pytest              # линтер и тесты
 PP_MAIN=/tmp/pp python app.py       # панель на тестовом каталоге
 ```
 
-- Весь backend — один файл `app.py` (FastAPI), интерфейс — `static/index.html` без сборки,
+- Backend — `app.py` (FastAPI) и модули `awg*.py`, интерфейс — `static/index.html` без сборки,
   `pp-run` — bash.
 - Тесты в `tests/`: разбор конфига, генерация units и конфигов, обновления, API и проверка портов.
 - CI (`.github/workflows/ci.yml`) прогоняет ruff, pytest на Python 3.10, 3.12, 3.13 и 3.14, shellcheck,
   синтаксис JS и проверку примера конфига.
+
+- `tools/build-amnezia-box.sh /tmp/pp-dist` с Go 1.25.5 в активном venv собирает Linux amd64
+  и arm64 и запускает интеграционный тест с локальным AWG-сервером. Тест использует
+  временные ключи и не требует VPN-подписки. Обычный `pytest` пропускает этот тест.
+  GitHub Actions сохраняет бинарники, исходники, лицензию upstream и `SHA256SUMS`
+  в артефакте. Публикация релиза `amnezia-box-v1.260910.0` с этими файлами выполняется
+  отдельно. Лицензия стороннего amnezia-box указана в `LICENSE-amnezia-box`.
 
 История изменений — [CHANGELOG.md](CHANGELOG.md). Лицензия — [MIT](LICENSE).

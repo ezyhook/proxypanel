@@ -159,6 +159,29 @@ a.btn:hover{border-color:var(--acc)}
 .plot i{flex:1;border-radius:2px 2px 0 0}
 .scale{display:flex;justify-content:space-between;color:var(--mute);font-size:11px;margin-top:3px}
 @media(max-width:400px){.grid{grid-template-columns:minmax(0,1fr)}.entry{flex-wrap:wrap}}
+#awgDlg{width:min(490px,94vw)}
+#awgDlg .dh{padding:14px 18px;font-size:16px;font-weight:600}
+#awgDlg .dh button{padding:0 6px;font-size:19px;color:var(--mute);background:none;border:none}
+#awgFields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;padding:18px;border:0;margin:0;min-width:0}
+#awgFields .wide{grid-column:1/-1}
+#awgFields label{font-size:13px;min-width:0}
+#awgFields :is(input:not([type=checkbox],[type=file]),select){
+  display:block;width:100%;margin-top:5px;font:inherit;color:var(--text);background:var(--bg);
+  padding:8px 10px;border:1px solid var(--line);border-radius:6px}
+#awgFields :focus-visible,#awgDrop:focus-within{outline:2px solid var(--acc);outline-offset:2px}
+#awgFields small{color:var(--mute);font:12px/1.5 system-ui,sans-serif}
+#awgFields .switch{margin-left:0;color:var(--text)}
+#awgDrop{display:flex;align-items:center;text-align:center;gap:6px;flex-direction:column;position:relative;
+  border:1px dashed var(--acc);border-radius:9px;padding:19px 10px;background:color-mix(in srgb,var(--acc) 6%,var(--panel))}
+#awgDrop.over,#awgDrop:hover{background:color-mix(in srgb,var(--acc) 14%,var(--panel))}
+#awgDrop b{color:var(--acc);overflow-wrap:anywhere;max-width:100%}
+#awgFile{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+#awgError:empty{display:none}
+#awgError{font-size:13px;overflow-wrap:anywhere}
+#awgFields .actions{justify-content:flex-end;border-top:1px solid var(--line);padding-top:14px}
+#awgFields .actions button{padding:7px 12px}
+#awgFields:disabled{opacity:.7}
+@media(max-width:440px){#awgFields .switch{grid-column:1/-1}}
 </style>
 </head>
 <body>
@@ -176,7 +199,8 @@ a.btn:hover{border-color:var(--acc)}
 <main>
   <div id="banners"></div>
 
-  <h2 id="s-tun">Туннели <span class="sub">каждый — отдельный процесс и свой порт</span></h2>
+  <h2 id="s-tun">Туннели <span class="sub">каждый — отдельный процесс и свой порт</span>
+    <button id="addAwg" onclick="openAwg()">+ Добавить AmneziaWG</button></h2>
   <div id="tunnels" class="grid"></div>
 
   <h2 id="s-apps">Приложения <span class="sub">ярлыки в меню и запуск через pp-run</span></h2>
@@ -196,6 +220,43 @@ a.btn:hover{border-color:var(--acc)}
     <button onclick="testNotify()">Тест уведомления</button></h2>
   <div class="events" id="events"></div>
 </main>
+
+<dialog id="awgDlg" aria-labelledby="awgTitle">
+  <form id="awgForm">
+    <div class="dh"><span id="awgTitle">Добавить AmneziaWG</span><span class="spacer"></span>
+      <button type="button" aria-label="Закрыть" onclick="$('#awgDlg').close()">×</button></div>
+    <fieldset id="awgFields">
+      <label id="awgDrop" class="wide">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="var(--acc)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 16V3m-5 5 5-5 5 5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>
+        <b id="awgFilename">Выберите или перетащите файл .conf</b>
+        <small>Экспорт AmneziaWG · UTF-8 · до 64 КиБ</small>
+        <input id="awgFile" type="file" accept=".conf" required>
+      </label>
+      <label>Имя туннеля
+        <input id="awgName" type="text" required maxlength="40" pattern="[a-z0-9][a-z0-9_\-]{0,39}" placeholder="netherlands" title="Строчные латинские буквы, цифры, дефис и подчёркивание">
+      </label>
+      <label>Движок
+        <select id="awgEngine"><option>amnezia-box</option><option>wireproxy-awg</option></select>
+      </label>
+      <label>Порт SOCKS5
+        <input id="awgPort" type="number" min="1" max="65535" placeholder="Автоматически">
+      </label>
+      <label>Порт HTTP
+        <input id="awgHttp" type="number" min="1" max="65535" placeholder="Как у SOCKS5">
+      </label>
+      <label class="switch"><input id="awgAuto" type="checkbox" checked>Автозапуск</label>
+      <label class="switch"><input id="awgUdp" type="checkbox" checked>Проверять UDP и UoT v2</label>
+      <small class="wide">Профиль сохранится отдельно в awg.d/. Файл proxies.yaml останется без изменений.</small>
+      <small id="awgHint" class="wide" role="status"></small>
+      <div id="awgError" class="wide bad" role="alert"></div>
+      <div class="wide actions">
+        <button type="submit" value="save" title="Записать профиль без применения конфигурации">Только сохранить</button>
+        <button type="submit" value="start" class="primary" id="awgStart">Добавить и запустить</button>
+      </div>
+    </fieldset>
+  </form>
+</dialog>
 
 <dialog id="logDlg">
   <div class="dh"><span>Логи</span><b id="logName"></b><span class="spacer"></span>
@@ -421,6 +482,93 @@ function probHtml(t) {
   (t.problems || []).forEach(p => out.push(`<span>⚠ ${esc(p)}</span>`));
   return out.length ? `<div class="prob">${out.join("")}</div>` : "";
 }
+// Файл читается только при отправке. Ключи не попадают в DOM или localStorage.
+function awgMissing(engine) {
+  return U?.components.some(c => c.name === engine && !c.installed?.path);
+}
+function awgHint() {
+  if ($("#awgFields").disabled) return;
+  const engine = $("#awgEngine").value, box = engine === "amnezia-box", missing = awgMissing(engine);
+  $("#awgHttp").placeholder = box ? "Как у SOCKS5" : "Выключен";
+  $("#awgUdp").disabled = !box;
+  $("#awgStart").textContent = missing ? "Установить и запустить" : "Добавить и запустить";
+  $("#awgHint").textContent = (missing ? (box
+    ? "При первом запуске установится amnezia-box. Сборка из исходников может занять несколько минут и потребовать около 2 ГБ свободного места."
+    : "При запуске панель установит wireproxy-awg.") : "") +
+    (!box ? " Движок wireproxy-awg не поддерживает UoT v2." : "") +
+    (S?.pending_apply ? " При запуске также применятся остальные сохранённые изменения." : "");
+  $("#awgHint").hidden = !$("#awgHint").textContent;
+}
+function openAwg() {
+  $("#awgForm").reset();
+  $("#awgError").textContent = "";
+  $("#awgFilename").textContent = "Выберите или перетащите файл .conf";
+  awgHint();
+  $("#awgDlg").showModal();
+  refreshComps().then(awgHint);
+}
+$("#awgEngine").onchange = awgHint;
+$("#awgFile").onchange = () => {
+  const file = $("#awgFile").files[0];
+  if (!file) return;
+  $("#awgFilename").textContent = file.name;
+  $("#awgName").value = file.name.replace(/\.conf$/i,"").toLowerCase().replace(/[^a-z0-9_-]+/g,"-")
+    .replace(/^[-_]+|[-_]+$/g,"").slice(0,40);
+  $("#awgError").textContent = "";
+};
+for (const ev of ["dragover","dragleave","drop"]) $("#awgDrop").addEventListener(ev, () => {
+  $("#awgDrop").classList.toggle("over", ev === "dragover");
+});
+$("#awgDlg").oncancel = e => { if ($("#awgFields").disabled) e.preventDefault(); };
+$("#awgForm").onsubmit = async e => {
+  e.preventDefault();
+  const file = $("#awgFile").files[0], engine = $("#awgEngine").value, start = e.submitter?.value === "start";
+  const error = $("#awgError"), fields = $("#awgFields");
+  error.textContent = "";
+  if (!file || !/\.conf$/i.test(file.name) || file.size > 65536) {
+    error.textContent = "Выберите один файл .conf до 64 КиБ"; return;
+  }
+  fields.disabled = $("#awgDlg .dh button").disabled = true;
+  try {
+    let text;
+    try { text = new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(await file.arrayBuffer()); }
+    catch { throw new Error("Не удалось прочитать файл как UTF-8"); }
+    const body = {name: $("#awgName").value, engine, text, start,
+      port: $("#awgPort").valueAsNumber, http_port: $("#awgHttp").valueAsNumber,
+      autostart: $("#awgAuto").checked, udp_check: $("#awgUdp").checked};
+    if (start && awgMissing(engine)) {
+      $("#awgHint").hidden = false;
+      $("#awgHint").textContent = "Устанавливаю " + engine + "… Не закрывайте панель.";
+      await api(`/api/updates/${engine}/install`, {method:"POST"});
+    }
+    const r = await api("/api/awg", {method:"POST",body:JSON.stringify(body)});
+    $("#awgDlg").close();
+    toast(r.warning || `${r.name} · 127.0.0.1:${r.port} · ${r.started ? "запущен" : "сохранён"}`, !!r.warning);
+  } catch (err) { error.textContent = err.message; }
+  finally {
+    fields.disabled = $("#awgDlg .dh button").disabled = false;
+    refresh(); await refreshComps(); awgHint();
+  }
+};
+async function awgAction(name, engine) {
+  const question = engine ? `Переключить ${name} на ${engine}? Работающий туннель перезапустится.`
+    : `Остановить ${name} и удалить его .conf и настройки из awg.d/?`;
+  if (!confirm(question + (S.pending_apply ? "\nПрименятся и остальные сохранённые изменения." : ""))) return;
+  try {
+    busy = true;
+    if (engine) await api(`/api/awg/${name}/engine`, {method:"POST",body:JSON.stringify({engine})});
+    else await api(`/api/awg/${name}`, {method:"DELETE"});
+    toast(engine ? name + " · " + engine : "Профиль удалён");
+  } catch (err) { fail(err); }
+  finally { busy = false; refresh(); refreshComps(); }
+}
+function awgStatus(h) {
+  return [["udp","UDP"],["uot","UoT v2"]].map(([key,title]) => {
+    const p = h?.[key];
+    return `<span>${title} · DNS</span><span class="${p ? (p.ok ? "ok" : "warn") : "mute"}">${p ? (p.ok ? p.ms + " мс" : esc(p.error)) : "—"}</span>`;
+  }).join("");
+}
+
 function card(id, t) {
   const u = t.unit; let [cls, st] = stateText(u);
   if (t.problems && t.problems.length && !(u && u.active === "active")) { cls = "failed"; st = "не запущен — см. ниже"; }
@@ -430,12 +578,12 @@ function card(id, t) {
   const enabled = u && u.enabled === "enabled";
   const ctl = true;
   if (cls === "active" && t.health?.ok === false) cls = t.health.http_ok ? "warn" : "failed";
-  if (cls === "active" && (t.health?.partial || t.health?.http_partial ||
+  if (cls === "active" && (t.health?.udp?.ok === false || t.health?.uot?.ok === false || t.health?.partial || t.health?.http_partial ||
       t.health?.http_ok === false || t.health?.offline || t.health?.resuming)) cls = "warn";
   const bad = (t.problems && t.problems.length) || t.looping;
   return `<div class="card ${bad ? "bad" : ""}">
     <div class="top"><span class="dot ${cls}"></span><span class="name">${esc(t.name)}</span>
-      ${t.kind ? `<span class="tag ${t.kind === "sing-box" ? "native" : ""}">${esc(t.kind)}${t.proto ? " · " + esc(t.proto) : ""}</span>` : ""}</div>
+      ${t.kind ? `<span class="tag ${t.native ? "native" : ""}">${esc(t.kind)}${t.proto ? " · " + esc(t.proto) : ""}</span>` : ""}</div>
     ${t.description ? `<div class="desc">${esc(t.description)}</div>` : ""}
     ${probHtml(t)}
     ${urlsHtml(t)}
@@ -445,6 +593,7 @@ function card(id, t) {
       ${t.port && !t.url ? `<span>порт</span><span>127.0.0.1:${t.port}</span>` : ""}
       ${t.requires && t.requires.length ? `<span>зависит от</span><span>${t.requires.map(esc).join(", ")}</span>` : ""}
       <span>проверка</span><span class="probe">${rtt}</span>
+      ${t.udp_check ? awgStatus(t.health) : ""}
       ${probes ? `<span>выход</span><span title="${org || ""}">${ip}</span>` : ""}
       ${org ? `<span>сеть</span><span title="${org}">${org}</span>` : ""}
       ${t.source ? `<span>источник</span><span title="${esc(t.source)}">${esc(t.source)}</span>` : ""}
@@ -461,6 +610,8 @@ function card(id, t) {
       ${ctl ? `<button title="Перезапустить" onclick="act(${jsa(id)},'restart')">↻</button>` : ""}
       ${probes ? `<button title="Проверить сейчас" onclick="check(${jsa(id)})">⟳</button>` : ""}
       <button onclick="openLogs(${jsa(id)})">Логи</button>
+      ${t.awg_switch ? `<button onclick="awgAction(${jsa(id)},${jsa(t.native ? "wireproxy-awg" : "amnezia-box")})">На ${t.native ? "wireproxy-awg" : "amnezia-box"}</button>` : ""}
+      ${t.imported ? `<button onclick="awgAction(${jsa(id)})">Удалить</button>` : ""}
       ${ctl && u && u.loaded ? `<label class="switch" title="Запуск при загрузке"><input type="checkbox" ${enabled ? "checked" : ""}
         onchange="act(${jsa(id)}, this.checked ? 'enable' : 'disable')"> автозапуск</label>` : ""}
     </div></div>`;
@@ -591,6 +742,7 @@ async function checkUpdates(btn) {
   catch (e) { fail(e) } finally { btn.disabled = false; btn.textContent = "Проверить обновления"; }
 }
 async function install(name) {
+  if (name === "amnezia-box") toast("Если нет готового выпуска, панель соберёт amnezia-box из исходников. Это может занять несколько минут.");
   installing.add(name); renderComps();
   try {
     const r = await api(`/api/updates/${name}/install`, {method: "POST"});

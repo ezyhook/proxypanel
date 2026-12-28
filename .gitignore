@@ -27,3 +27,6 @@ run/
 
 # Local recovery budget
 .recovery.json
+
+# Импортированные профили AWG содержат приватные ключи
+awg.d/

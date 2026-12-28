@@ -1,7 +1,7 @@
 [project]
 name = "proxypanel"
 version = "0.10.0"
-description = "Локальная веб-панель для SOCKS/HTTP-туннелей на Linux: ssh, hysteria2, wireproxy, sing-box, wg-obfuscator"
+description = "Локальная веб-панель для SOCKS/HTTP-туннелей на Linux: ssh, hysteria2, wireproxy, amnezia-box, sing-box, wg-obfuscator"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -16,7 +16,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.5"]
 
-# Приложение — один файл app.py рядом со static/; ставится install.sh, а не pip.
+# Приложение — app.py и модули awg*.py рядом со static/; ставится install.sh, а не pip.
 # pyproject нужен для зависимостей, ruff и pytest.
 
 [tool.ruff]

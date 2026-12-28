@@ -2,8 +2,8 @@
 """ProxyPanel — локальная панель для управления и комбинирования SOCKS-туннелей.
 
 Раскладка (корень ~/main, переопределяется переменной PP_MAIN):
-  ~/main/bin/                          бинарники: sing-box, hysteria, wireproxy, wireproxy-awg, wg-obfuscator
-  ~/main/.config/proxypanel/           proxies.yaml, конфиги клиентов, state.json, run/*.sh
+  ~/main/bin/                          бинарники клиентов и pp-run
+  ~/main/.config/proxypanel/           proxies.yaml, awg.d/, конфиги клиентов, state.json, run/*.sh
   ~/main/.local/share/proxypanel/      само приложение и venv
   ~/.config/systemd/user/pp-*.service  units (systemd читает их только оттуда)
 
@@ -13,7 +13,7 @@
     каждое в свой порт;
   * native-туннели: outbound/endpoint sing-box (vless/hysteria2/wireguard/...) — панель
     собирает для каждого отдельный процесс sing-box;
-  * AmneziaWG (wireproxy-awg): конфиг awg-quick из клиента Amnezia как есть;
+  * AmneziaWG (amnezia-box и wireproxy-awg): импорт awg-quick из клиента Amnezia;
   * обёртка wg-obfuscator для WireGuard-туннелей (wireproxy или native wireguard):
     панель сама поднимает обфускатор и направляет на него Endpoint;
   * цепочки «туннель через туннель» (via): ssh через ProxyCommand, native через detour;
@@ -60,6 +60,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+import awg
+import awg_build
+import awg_probe
+import awg_profiles
 import certifi
 import httpx
 import yaml
@@ -194,6 +198,11 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "repo": "windtf/wireproxy", "bin": "wireproxy", "version_args": ["--version"],
         "asset": {"amd64": r"^wireproxy_linux_amd64\.tar\.gz$", "arm64": r"^wireproxy_linux_arm64\.tar\.gz$"},
     },
+    "amnezia-box": {
+        "repo": "ezyhook/proxypanel", "bin": "amnezia-box", "version_args": ["version"], "optional": True,
+        "tag_re": r"^amnezia-box-v1[.]",
+        "asset": {arch: rf"^amnezia-box-linux-{arch}$" for arch in ("amd64", "arm64")},
+    },
     "wireproxy-awg": {  # форк wireproxy с AmneziaWG; в архиве бинарник тоже называется wireproxy
         "repo": "artem-russkikh/wireproxy-awg", "bin": "wireproxy-awg", "archive_bin": "wireproxy",
         "version_args": ["--version"], "optional": True,
@@ -235,6 +244,8 @@ def _prog(cmd: str) -> str:
 
 def client_kind(t: dict) -> str:
     """Какой клиент запускает туннель: kind, если он из KIND_CMDS, иначе — по программе в cmd."""
+    if t.get("kind") == awg.ENGINE:
+        return awg.ENGINE
     k = t["kind"] if t.get("kind") in KIND_CMDS else _prog(t.get("cmd") or "")
     return KIND_ALIASES.get(k, k)
 
@@ -419,7 +430,75 @@ def _config_text(path: Path, sources: dict[Path, str] | None = None) -> str:
     return sources[path]
 
 
-def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
+def _snapshot() -> awg_profiles.Snapshot:
+    try:
+        return awg_profiles.snapshot(CONF_DIR)
+    except (OSError, awg.Invalid) as exc:
+        raise ConfigError("Не удалось открыть каталог awg.d") from exc
+
+
+def _awg_name(name: str) -> bool:
+    return bool(NAME_RE.fullmatch(name) and name not in RESERVED and name != "all"
+                and not name.endswith(("-obfs", "-http")))
+
+
+def _add_profiles(cfg: dict, files: awg_profiles.Snapshot, ports: dict[int, str]) -> None:
+    tunnels = cfg["tunnels"]
+    reserved = {g.get("port") for g in cfg["groups"].values()
+                if isinstance(g, dict) and type(g.get("port")) is int}
+    sb = cfg["singbox"]
+    if sb["enabled"]:
+        reserved.update((sb["port"], sb["clash_api_port"]))
+    for t in tunnels.values():
+        ob = t.get("obfuscator")
+        if isinstance(ob, dict) and type(ob.get("listen_port")) is int:
+            reserved.add(ob["listen_port"])
+    # Сначала учитываем сохранённые порты, потом назначаем их новым файлам.
+    names = [p[:-5] for p in files if p.endswith(".conf")]
+    for name in sorted(names, key=lambda n: (n + ".yaml" not in files, n)):
+        if not _awg_name(name) or name in tunnels or name in cfg["groups"]:
+            cfg["_warnings"].append(f"awg.d/{name}.conf пропущен. Недопустимое или занятое имя")
+            continue
+        try:
+            text, opts = awg_profiles.read(files, name)
+            ep, dns = awg.parse(text)
+            hp = opts["http_port"]
+            if opts["port"] is None:
+                opts["port"] = next((p for p in range(1081, 65536)
+                                     if p != hp and p not in ports and p not in reserved and not port_busy(p)), None)
+                if opts["port"] is None:
+                    raise awg.Invalid("Нет свободного порта")
+                cfg["_awg_new"][name] = opts
+            port = opts["port"]
+            for p in (port, hp):
+                if p and (p in ports or p in reserved or port == hp):
+                    raise awg.Invalid(f"Порт {p} уже используется в конфигурации")
+        except awg.Invalid as exc:
+            cfg["_awg_new"].pop(name, None)
+            cfg["_awg_invalid"][name] = str(exc)
+            cfg["_warnings"].append(f"awg.d/{name}.conf пропущен. {exc}")
+            continue
+        ports[port] = name
+        if hp:
+            ports[hp] = name
+        native = opts["engine"] == awg.ENGINE
+        src = str(CONF_DIR / "awg.d" / (name + ".conf"))
+        t = {"port": port, "http_port": hp, "autostart": opts["autostart"], "description": opts["description"],
+             "socks": True, "exit": True, "env": {}, "requires": [], "native": native,
+             "_imported": True, "_awg_options": opts, "_awg_switch": True, "config": src,
+             "recovery": validate_recovery(name, {}, True, cfg["health"]["recovery"])}
+        if native:
+            t.update(kind=awg.ENGINE, endpoint=ep, _proto="awg", _native_file=src,
+                     _awg_dns=dns, udp_check=opts["udp_check"], _http_port=hp or port, _http_mode="native")
+        else:
+            t.update(kind="amneziawg", cmd=KIND_CMDS["amneziawg"], _config_src=src, _config_text=text)
+            if hp:
+                t.update(_http_port=hp, _http_mode="wireproxy")
+        tunnels[name] = t
+
+
+def parse_config(text: str, *, sources: dict[Path, str] | None = None,
+                 profiles: awg_profiles.Snapshot | None = None) -> dict:
     try:
         raw = yaml.safe_load(text) or {}
     except yaml.YAMLError as e:
@@ -430,6 +509,8 @@ def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
     cfg["tunnels"] = cfg.get("tunnels") or {}
     cfg["groups"] = cfg.get("groups") or {}
     cfg["_warnings"] = []
+    cfg["_awg_new"], cfg["_awg_invalid"] = {}, {}
+    profiles = profiles or {}
     tunnels, groups = cfg["tunnels"], cfg["groups"]
     sb_on = bool(cfg["singbox"]["enabled"])
 
@@ -470,6 +551,14 @@ def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
             raise ConfigError(f"туннель {name}: restart_sec — целое число секунд 0…3600")
         kind = t.get("kind")
         conf = t.get("config")
+        t.pop("_imported", None)
+        t["_awg_switch"] = bool(conf and kind in ("amneziawg", awg.ENGINE)
+                                and not any(k in t for k in ("cmd", "via", "obfuscator")) and t.get("port"))
+        if t["_awg_switch"] and name + ".engine" in profiles:
+            choice = profiles[name + ".engine"]
+            if choice not in (b"amnezia-box", b"wireproxy-awg"):
+                raise ConfigError(f"{name}: повреждён файл .engine")
+            t["kind"] = kind = awg.ENGINE if choice == b"amnezia-box" else "amneziawg"
         if conf is not None:  # файл клиента: wireproxy .conf, hysteria .yaml, sing-box .json …
             if not isinstance(conf, str) or not conf.strip():
                 raise ConfigError(f"туннель {name}: config — путь к файлу")
@@ -486,6 +575,17 @@ def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
         if inline and conf is not None:
             raise ConfigError(f"туннель {name}: либо outbound/endpoint прямо в конфиге, "
                               "либо config: файл.json — не оба")
+        if kind == awg.ENGINE:
+            if not conf or t.get("cmd") or t.get("via") or t.get("obfuscator") or t.get("reject_blocked"):
+                raise ConfigError(f"{name}: для amnezia-box нужен config .conf без cmd, via и obfuscator")
+            if not isinstance(t.get("udp_check", True), bool):
+                raise ConfigError(f"{name}: udp_check должен быть true или false")
+            try:
+                t["endpoint"], t["_awg_dns"] = awg.parse(t.pop("_config_text"))
+            except awg.Invalid as exc:
+                raise ConfigError(f"{name}: {exc}") from None
+            t["_native_file"] = t.pop("_config_src")
+            inline = True
         # sing-box из JSON: один outbound/endpoint (= как inline) или полный конфиг sing-box
         if not inline and conf is not None and not t.get("cmd") and (
                 kind == "sing-box" or (kind is None and str(conf).lower().endswith(".json"))):
@@ -513,6 +613,8 @@ def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
                 raise ConfigError(f"туннель {name}: outbound/endpoint — объект sing-box с полем type")
             if "tag" in obj or "detour" in obj:
                 raise ConfigError(f"туннель {name}: не пишите tag/detour — их задаёт панель (detour = via)")
+            if obj.get("type") == "awg" and kind != awg.ENGINE:
+                raise ConfigError(f"{name}: используйте kind: amnezia-box с config .conf")
             if obj.get("type") == "wireguard":
                 normalize_wireguard(name, obj)
             if t.get("cmd"):
@@ -520,7 +622,7 @@ def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
                                   "панель сама соберёт и запустит sing-box")
             if t.get("port") is None:
                 raise ConfigError(f"туннель {name}: нужен port — это локальный SOCKS-вход туннеля")
-            t["kind"] = "sing-box"
+            t["kind"] = awg.ENGINE if kind == awg.ENGINE else "sing-box"
             t["_proto"] = str(obj["type"])
         else:
             if not t.get("cmd"):
@@ -535,9 +637,9 @@ def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
             t.setdefault("kind", KIND_ALIASES.get(_prog(t["cmd"]), _prog(t["cmd"])))
             if "_config_text" in t:
                 _sync_ports_from_file(name, t, cfg)
-                if client_kind(t) == "wireproxy" and (awg := _awg_params(name, t, sources)):
+                if client_kind(t) == "wireproxy" and (awg_keys := _awg_params(name, t, sources)):
                     # обычный wireproxy молча пропустит Jc/H1… и будет слать чистый WireGuard — сервер AWG не ответит
-                    raise ConfigError(f"туннель {name}: в конфиге параметры AmneziaWG ({', '.join(awg[:4])}…) — "
+                    raise ConfigError(f"туннель {name}: в конфиге параметры AmneziaWG ({', '.join(awg_keys[:4])}…) — "
                                       "укажите kind: amneziawg (клиент wireproxy-awg)")
         if t.get("port") is not None:
             take_port(t["port"], name)
@@ -576,13 +678,16 @@ def parse_config(text: str, *, sources: dict[Path, str] | None = None) -> dict:
         t["requires"] = t.get("requires") or []
         if not isinstance(t["requires"], list):
             raise ConfigError(f"туннель {name}: requires — список имён туннелей")
-        for r in t["requires"]:
-            if not isinstance(r, str) or r not in tunnels:
-                raise ConfigError(f"туннель {name}: requires ссылается на неизвестный {r!r}")
         env = t.get("env") or {}
         if not isinstance(env, dict) or any(not isinstance(k, str) or not ENV_RE.fullmatch(k) for k in env):
             raise ConfigError(f"туннель {name}: env должен быть словарём ИМЯ: значение")
         t["env"] = env
+
+    _add_profiles(cfg, profiles, ports)
+    for name, t in tunnels.items():
+        for r in t["requires"]:
+            if not isinstance(r, str) or r not in tunnels:
+                raise ConfigError(f"туннель {name}: requires ссылается на неизвестный {r!r}")
 
     # ── группы (только для комбинатора) ──
     exits = {n for n, t in tunnels.items() if t["exit"]}
@@ -868,7 +973,7 @@ def _awg_params(name: str, t: dict, sources: dict[Path, str] | None = None) -> l
     return [k for k in AWG_KEYS if ini_values(text, "Interface", k)]
 
 
-_CONFIG_CACHE: tuple[Path, Path, dict[Path, str], dict] | None = None
+_CONFIG_CACHE: tuple[Path, Path, dict[Path, str], dict, awg_profiles.Snapshot] | None = None
 
 
 def load_config() -> dict:
@@ -879,8 +984,9 @@ def load_config() -> dict:
     # Сравниваем содержимое, не mtime: внешние правки и атомарные замены видны сразу.
     sources: dict[Path, str] = {}
     text = _config_text(CONF_FILE, sources)
+    profiles = _snapshot()
     cached = _CONFIG_CACHE
-    if cached is not None and cached[:2] == (CONF_FILE, CONF_DIR):
+    if cached is not None and cached[:2] == (CONF_FILE, CONF_DIR) and profiles == cached[4]:
         try:
             if all(_config_text(path, sources) == old for path, old in cached[2].items()):
                 return copy.deepcopy(cached[3])
@@ -889,8 +995,8 @@ def load_config() -> dict:
     _CONFIG_CACHE = None
     # Не сохраняем в кэше зависимости, которые больше не используются.
     sources = {CONF_FILE: text}
-    cfg = parse_config(text, sources=sources)
-    _CONFIG_CACHE = (CONF_FILE, CONF_DIR, sources, copy.deepcopy(cfg))
+    cfg = parse_config(text, sources=sources, profiles=profiles)
+    _CONFIG_CACHE = (CONF_FILE, CONF_DIR, sources, copy.deepcopy(cfg), profiles)
     return cfg
 
 
@@ -1053,6 +1159,8 @@ def render_singbox_full(name: str, t: dict, text: str) -> str:
 
 def build_native(name: str, t: dict, cfg: dict) -> dict:
     """Отдельный процесс sing-box на один native-туннель: SOCKS-вход → outbound (→ detour)."""
+    if t["kind"] == awg.ENGINE:
+        return awg.config(t["endpoint"], t["_awg_dns"], t["port"], t.get("http_port"), cfg["singbox"]["log_level"])
     obj = copy.deepcopy(t.get("outbound") or t.get("endpoint"))
     obj["tag"] = "out"
     outbounds: list[dict] = []
@@ -1108,6 +1216,9 @@ def _script(body: str, env: dict | None = None) -> str:
 
 
 def tunnel_cmd(name: str, t: dict, cfg: dict) -> str:
+    if t["kind"] == awg.ENGINE:
+        return shlex.join([sys.executable, str(Path(awg.__file__).resolve()),
+                           _find_prog(awg.ENGINE) or str(BIN_DIR / awg.ENGINE), str(RUN_DIR / f"{name}.json")])
     if t["native"]:
         return f"{shlex.quote(singbox_bin(cfg) or 'sing-box')} run -c {shlex.quote(str(RUN_DIR / (name + '.json')))}"
     cmd = subst(t["cmd"].strip(), name, t, cfg)
@@ -1594,7 +1705,7 @@ def write_run_helpers(cfg: dict, report: dict) -> None:
                          f"socks5 127.0.0.1 {tg['socks']}\n")
     for d, ext in ((ENV_DIR, ".env"), (PCHAINS_DIR, ".conf")):
         for f in d.glob(f"*{ext}"):
-            if f.stem not in targets:
+            if f.stem not in targets and f.stem not in cfg.get("_awg_invalid", {}):
                 f.unlink(missing_ok=True)
     apps = cfg.get("apps") or {}
     if apps and not PP_RUN.exists():
@@ -1675,7 +1786,9 @@ def preflight(cfg: dict, st: dict[str, dict]) -> dict[str, list[str]]:
     for n, t in cfg["tunnels"].items():
         p: list[str] = []
         running = (st.get(unit_of(n)) or {}).get("active") == "active"
-        if (t["native"] or t.get("_http_mode") == "bridge") and not sb_ok:
+        if t["kind"] == awg.ENGINE and not _find_prog(awg.ENGINE):
+            p.append("нет amnezia-box — установите в разделе «Компоненты»")
+        if ((t["native"] and t["kind"] == "sing-box") or t.get("_http_mode") == "bridge") and not sb_ok:
             p.append("нет sing-box — установите в разделе «Компоненты»")
         if not t["native"]:
             cmd = tunnel_cmd(n, t, cfg)
@@ -1734,6 +1847,14 @@ async def _singbox_check(binary: str | None, conf: dict, label: str) -> None:
         raise ConfigError(f"sing-box check ({label}) не прошёл:\n{msg}")
 
 
+async def _check_box(binary: str, config: dict, name: str) -> None:
+    try:
+        await _singbox_check(binary, config, name)
+    except ConfigError:
+        # Сообщения CLI могут включать исходную строку с ключом.
+        raise ConfigError(f"{name}: amnezia-box check отклонил конфигурацию. Проверьте сборку с with_awg") from None
+
+
 async def _awg_configtest(name: str, t: dict, cfg: dict) -> str | None:
     """wireproxy-awg -n: параметры AmneziaWG (H1–H4, S1/S2, I1…) проверяет сам клиент. Текст ошибки или None."""
     try:
@@ -1749,12 +1870,16 @@ async def _awg_configtest(name: str, t: dict, cfg: dict) -> str | None:
     msg = re.sub(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d ", "", msg[0])  # без метки времени log.Print
     if rc == 124 or "lookup " in msg:  # configtest резолвит Endpoint — без DNS это не ошибка конфига
         return None
-    return msg[:300]
+    return "проверьте файл .conf" if t.get("_imported") else msg[:300]
 
 
 def conf_hash() -> str | None:
     try:
-        return hashlib.sha256(CONF_FILE.read_bytes()).hexdigest()
+        digest = hashlib.sha256(CONF_FILE.read_bytes())
+        for name, data in _snapshot().items():
+            digest.update(name.encode("utf-8", "surrogateescape") + b"\0")
+            digest.update(hashlib.sha256(data).digest() if data is not None else b"!")
+        return digest.hexdigest()
     except OSError:
         return None
 
@@ -1811,7 +1936,7 @@ async def _apply_config() -> dict:
     blocked_units: dict[str, str] = {}  # unit -> текст проблемы
     for n, plist in problems.items():
         blocked_units[SINGBOX_UNIT if n == "singbox" else unit_of(n)] = f"{n} не запускаю: " + "; ".join(plist)
-    need_sb = cfg["singbox"]["enabled"] or any(t["native"] for t in cfg["tunnels"].values())
+    need_sb = cfg["singbox"]["enabled"] or any(t["native"] and t["kind"] == "sing-box" for t in cfg["tunnels"].values())
     if need_sb and not binary:
         report["warnings"].append("sing-box не найден — установите его в разделе «Компоненты»")
     if any(t.get("_obfs_port") for t in cfg["tunnels"].values()) and not (
@@ -1823,13 +1948,24 @@ async def _apply_config() -> dict:
     bridges = {n: build_http_bridge(n, t, cfg) for n, t in cfg["tunnels"].items() if t.get("_http_mode") == "bridge"}
     if bridges and not binary:
         report["warnings"].append("HTTP-мосту нужен sing-box — установите его в разделе «Компоненты»")
+    box = _find_prog(awg.ENGINE)
     for n, conf in natives.items():
-        await _singbox_check(binary, conf, n)
+        if cfg["tunnels"][n]["kind"] == awg.ENGINE:
+            if box:
+                await _check_box(box, conf, n)
+        else:
+            await _singbox_check(binary, conf, n)
     for n, conf in bridges.items():
         await _singbox_check(binary, conf, f"{n}-http")
     combiner = build_singbox(cfg) if cfg["singbox"]["enabled"] else None
     if combiner:
         await _singbox_check(binary, combiner, "комбинатор")
+
+    if cfg["_awg_new"]:
+        folder = awg_profiles.directory(CONF_DIR)
+        for name, opts in cfg["_awg_new"].items():
+            write_if_changed(folder / (name + ".yaml"), yaml.safe_dump(opts, allow_unicode=True), 0o600)
+        applied = conf_hash()
 
     keep: set[Path] = set()  # что записали в run/ при этом apply
     staged: dict[Path, tuple[str, int | None]] = {}
@@ -1904,7 +2040,7 @@ async def _apply_config() -> dict:
 
     if UNIT_DIR.exists():
         for p in sorted(UNIT_DIR.glob(f"{PREFIX}*.service")):
-            if p.name in wanted or p.name == PANEL_UNIT:
+            if p.name in wanted or p.name == PANEL_UNIT or p.stem.removeprefix(PREFIX) in cfg["_awg_invalid"]:
                 continue
             touch(p.name)
             await apply_sctl("disable", "--now", p.name)
@@ -1914,6 +2050,8 @@ async def _apply_config() -> dict:
     # всё в run/ генерирует панель: файлы, которые в этот раз не записаны, — от удалённых туннелей
     # и выключенных опций (например, <имя>.wg.conf с ключами после снятия obfuscator)
     for f in RUN_DIR.iterdir():
+        if f.stem in cfg["_awg_invalid"]:
+            continue  # повреждённый .conf не должен удалить последнюю рабочую версию
         if f.is_file() and not f.name.startswith(".") and f not in keep:
             f.unlink(missing_ok=True)
 
@@ -2513,7 +2651,16 @@ async def health_cycle() -> float | None:
         need_ip = n in _FORCE_IP or "ip" not in prev or now - prev.get("ip_at", 0) >= h["ip_interval"]
         jobs[n] = (probe(port, h, need_ip, http_ports.get(n)), need_ip)
     _FORCE_IP.difference_update(jobs)
-    results = await asyncio.gather(*(j[0] for j in jobs.values()))
+
+    async def with_udp(name: str, job) -> dict:
+        tunnel = cfg["tunnels"].get(name, {})
+        if tunnel.get("kind") != awg.ENGINE or not tunnel.get("udp_check", True):
+            return await job
+        tcp, udp = await asyncio.gather(job, awg_probe.check_udp(
+            tunnel["port"], tunnel["_awg_dns"], min(5, h["timeout"])))
+        return {**tcp, **udp}
+
+    results = await asyncio.gather(*(with_udp(n, j[0]) for n, j in jobs.items()))
     by_name = dict(zip(jobs, results, strict=True))
     await asyncio.gather(*(correlate_dns(unit_of(n), st[unit_of(n)].get("pid"), now, result)
                            for n, result in by_name.items() if n != ENTRY and result.get("ok") is False
@@ -2807,7 +2954,12 @@ async def check_component(cfg: dict, name: str, comp: dict) -> dict:
     arch = host_arch()
     pat = re.compile(comp["asset"][arch])
     tag_re = re.compile(comp.get("tag_re") or ".")
-    r, route = await gh_get(cfg, f"{GITHUB_API}/repos/{comp['repo']}/releases?per_page=30")
+    try:
+        r, route = await gh_get(cfg, f"{GITHUB_API}/repos/{comp['repo']}/releases?per_page=30")
+    except RuntimeError:
+        if name == awg.ENGINE:
+            return awg_build.source_info(arch)
+        raise
     for rel in r.json():
         if rel.get("draft") or (rel.get("prerelease") and not cfg["updates"]["prerelease"]):
             continue
@@ -2826,6 +2978,8 @@ async def check_component(cfg: dict, name: str, comp: dict) -> dict:
             "html_url": rel.get("html_url"), "published": rel.get("published_at"),
             "checked_at": time.time(), "route": route,
         }
+    if name == awg.ENGINE:
+        return awg_build.source_info(arch)
     raise RuntimeError(f"в последних релизах {comp['repo']} нет файла для linux-{arch}")
 
 
@@ -2931,7 +3085,7 @@ def affected_units(cfg: dict | None, binname: str) -> list[str]:
     word = re.compile(rf"(^|[\s/]){re.escape(binname)}(\s|$)")
     units = []
     for n, t in cfg["tunnels"].items():
-        if (t["native"] and binname == "sing-box") or (not t["native"] and word.search(t["cmd"])):
+        if (t["native"] and binname == t["kind"]) or (not t["native"] and word.search(t["cmd"])):
             units.append(unit_of(n))
         if t.get("_obfs_port") and binname == "wg-obfuscator":
             units.append(obfs_unit(n))
@@ -2998,16 +3152,22 @@ async def install_component(name: str, require_verified: bool = False) -> dict:
             if expected and expected != sha:
                 raise RuntimeError(f"sha256 не совпадает: ожидалось {expected}, получено {sha}")
             verified = bool(expected)
-            if require_verified and not verified:
+            if (require_verified or name == awg.ENGINE) and not verified:
                 raise RuntimeError("автообновление без контрольной суммы запрещено")
-            data = _extract(dl, asset, comp.get("archive_bin") or comp["bin"])
             new = tmpdir / comp["bin"]
-            new.write_bytes(data)
+            if name == awg.ENGINE and info.get("source_build"):
+                event("info", name, "Сборка amnezia-box из проверенных исходников. Это может занять несколько минут.")
+                sha = await awg_build.build(cfg, host_arch(), dl, new, gh_download)
+                size = new.stat().st_size
+            else:
+                new.write_bytes(_extract(dl, asset, comp.get("archive_bin") or comp["bin"]))
             new.chmod(0o755)
             rc, out, err = await run(str(new), *comp.get("version_args", ["--version"]), timeout=10)
             got = VER_RE.search(out + "\n" + err)
             if rc != 0 or not got:
                 raise RuntimeError(f"новый бинарь не запускается (код {rc}): {(err or out).strip()[:200]}")
+            if name == awg.ENGINE and "with_awg" not in out:
+                raise RuntimeError("Сборка amnezia-box без поддержки AWG")
             dest = BIN_DIR / comp["bin"]
             _replace_binary(new, dest, tmpdir)
         finally:
@@ -3201,6 +3361,9 @@ async def state():
     tunnels = [{
         "name": n,
         "kind": t.get("kind", ""),
+        "imported": bool(t.get("_imported")),
+        "awg_switch": bool(t.get("_awg_switch")),
+        "udp_check": t.get("kind") == awg.ENGINE and t.get("udp_check", True),
         "proto": t.get("_proto"),
         "source": (Path(t["_native_file"]).name if t.get("_native_file") else
                    ("полный конфиг " + Path(t["_config_src"]).name) if t.get("_sb_full") else None),
@@ -3378,6 +3541,185 @@ async def logs_ws(ws: WebSocket, name: str):
         await stop_child(proc)
 
 
+@app.exception_handler(awg.Invalid)
+async def _awg_error(_: Request, e: awg.Invalid):
+    return JSONResponse({"detail": str(e)}, status_code=400)
+
+
+def _awg_candidate(files: awg_profiles.Snapshot, name: str) -> tuple[dict, dict]:
+    cfg = parse_config(CONF_FILE.read_text(), profiles=files)
+    if name in cfg["_awg_invalid"]:
+        raise awg.Invalid(cfg["_awg_invalid"][name])
+    t = cfg["tunnels"].get(name)
+    if not t or not t.get("_awg_switch"):
+        raise HTTPException(409, "Имя занято или профиль не поддерживает смену движка")
+    return cfg, t
+
+
+async def _check_engine(cfg: dict, name: str, t: dict, required: bool) -> None:
+    engine = awg.ENGINE if t["native"] else awg.LEGACY
+    binary = _find_prog(engine)
+    if not binary:
+        if required:
+            raise HTTPException(409, f"Сначала установите {engine} в разделе «Компоненты»")
+        return
+    if t["native"]:
+        await _check_box(binary, build_native(name, t, cfg), name)
+    else:
+        with tempfile.NamedTemporaryFile(dir=RUN_DIR, suffix=".conf", mode="w") as f:
+            f.write(render_config(name, t, cfg)[config_out(name, t)])
+            f.flush()
+            rc, _, err = await run(binary, "-n", "-c", f.name, timeout=15)
+            if rc and "lookup " not in err:
+                raise awg.Invalid("wireproxy-awg отклонил конфигурацию")
+
+
+async def _awg_request(request: Request) -> dict:
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > 2 * awg.MAX_CONF:
+            raise HTTPException(413, "Слишком большой запрос")
+        data.extend(chunk)
+    try:
+        body = json.loads(data)
+    except (ValueError, RecursionError):
+        raise awg.Invalid("Некорректный запрос импорта") from None
+    if not isinstance(body, dict):
+        raise awg.Invalid("Нужен файл .conf")
+    return body
+
+
+async def _wait_awg(unit: str, port: int) -> None:
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        status = (await units_status([unit])).get(unit, {})
+        if status.get("active") == "active" and await awg_probe.socks_ready(port):
+            return
+        await asyncio.sleep(.2)
+    raise RuntimeError("SOCKS5 не ответил за 6 секунд, проверьте журнал туннеля")
+
+
+@app.post("/api/awg")
+async def import_awg(request: Request):
+    body = await _awg_request(request)
+    name = body.pop("name", None)
+    text = body.pop("text", None)
+    start = body.pop("start", True)
+    if not isinstance(name, str) or not _awg_name(name):
+        raise awg.Invalid("Недопустимое или зарезервированное имя. Используйте до 40 символов a–z, 0–9, - и _")
+    if not isinstance(text, str) or not isinstance(start, bool):
+        raise awg.Invalid("Нужен файл .conf и флаг запуска")
+    opts = awg_profiles.options(body)
+    try:
+        raw = text.encode("utf-8")
+    except UnicodeError:
+        raise awg.Invalid("Проверьте кодировку UTF-8") from None
+    if len(raw) > awg.MAX_CONF:
+        raise awg.Invalid("Нужен файл .conf до 64 КиБ")
+    async with APPLY_LOCK:
+        secure_dirs()
+        files = _snapshot()
+        conf, meta = name + ".conf", name + ".yaml"
+        current = load_config()
+        if (name in current["tunnels"] or name in current["groups"]
+                or any(name + suffix in files for suffix in (".yaml", ".conf", ".engine"))):
+            raise HTTPException(409, "Профиль с таким именем уже существует")
+        files[conf], files[meta] = raw, yaml.safe_dump(opts).encode()
+        cfg, t = _awg_candidate(files, name)
+        for port in (t["port"], t.get("http_port")):
+            if port and port_busy(port):
+                raise HTTPException(409, f"Порт {port} занят")
+        await _check_engine(cfg, name, t, start)
+        folder = awg_profiles.directory(CONF_DIR, create=True)
+        if any((folder / f).exists() or (folder / f).is_symlink() for f in (conf, meta)):
+            raise HTTPException(409, "Файл уже существует")
+        write_if_changed(folder / meta, yaml.safe_dump(t["_awg_options"], allow_unicode=True), 0o600)
+        try:
+            write_if_changed(folder / conf, text, 0o600)
+        except OSError:
+            (folder / meta).unlink(missing_ok=True)
+            raise
+        result = {"name": name, "port": t["port"], "http_port": t.get("_http_port"),
+                  "started": False}
+        if start:
+            # При сбое systemd оставляем профиль для повторного «Применить».
+            try:
+                report = await _apply_config()
+                if name in report["blocked"]:
+                    raise RuntimeError("проверьте предупреждения на карточке")
+                unit = unit_of(name)
+                if not t["autostart"] or unit not in report["created"]:
+                    await apply_sctl("start", unit)
+                await _wait_awg(unit, t["port"])
+                result["started"] = True
+            except (OSError, RuntimeError, ConfigError) as exc:
+                result["warning"] = f"Профиль сохранён. Не удалось запустить — {exc}"
+        return result
+
+
+@app.delete("/api/awg/{name}")
+async def remove_awg(name: str):
+    async with APPLY_LOCK:
+        files = _snapshot()
+        if not _awg_name(name) or not load_config()["tunnels"].get(name, {}).get("_imported"):
+            raise HTTPException(404, "Импортированный профиль не найден")
+        conf, meta = name + ".conf", name + ".yaml"
+        remaining = {k: v for k, v in files.items() if k not in (conf, meta)}
+        parse_config(CONF_FILE.read_text(), profiles=remaining)  # проверяем ссылки из групп, via и apps
+        folder = awg_profiles.directory(CONF_DIR)
+        (folder / conf).unlink()
+        try:
+            (folder / meta).unlink(missing_ok=True)
+            return await _apply_config()
+        except (RuntimeError, ConfigError, OSError, asyncio.CancelledError):
+            for filename in (meta, conf):
+                if files.get(filename) is not None:
+                    write_if_changed(folder / filename, files[filename], 0o600)
+            raise
+
+
+@app.post("/api/awg/{name}/engine")
+async def switch_awg(name: str, body: dict = Body(...)):
+    engine = body.get("engine")
+    if engine not in (awg.ENGINE, awg.LEGACY) or not _awg_name(name):
+        raise awg.Invalid("Неизвестный движок или имя")
+    async with APPLY_LOCK:
+        secure_dirs()
+        files = _snapshot()
+        _, old = _awg_candidate(files, name)
+        if old.get("_imported"):
+            filename = name + ".yaml"
+            data = yaml.safe_dump({**old["_awg_options"], "engine": engine}, allow_unicode=True).encode()
+        else:
+            filename = name + ".engine"
+            data = engine.encode()
+        before = files.get(filename)
+        if filename in files and before is None:
+            raise awg.Invalid("Недоступен файл настроек профиля")
+        cfg, t = _awg_candidate({**files, filename: data}, name)
+        await _check_engine(cfg, name, t, True)
+        unit = unit_of(name)
+        running = (await units_status([unit])).get(unit, {}).get("active") == "active"
+        path = awg_profiles.directory(CONF_DIR, create=True) / filename
+        write_if_changed(path, data, 0o600)
+        try:
+            report = await _apply_config()
+            if name in report["blocked"]:
+                raise RuntimeError("запуск заблокирован")
+            if running:
+                await _wait_awg(unit, t["port"])
+        except (RuntimeError, ConfigError, OSError) as exc:
+            if before is None:
+                path.unlink(missing_ok=True)
+            else:
+                write_if_changed(path, before, 0o600)
+            await _apply_config()
+            if running:
+                await apply_sctl("restart", unit)
+            raise RuntimeError(f"Восстановлен предыдущий движок. {exc}") from exc
+        return {"ok": True, "engine": engine}
+
+
 @app.get("/api/config")
 async def get_config():
     return {"path": str(CONF_FILE), "text": CONF_FILE.read_text() if CONF_FILE.exists() else ""}
@@ -3390,7 +3732,7 @@ async def put_config(body: dict = Body(...)):
     force = bool(body.get("force"))
     error, warnings = None, []
     try:
-        warnings = parse_config(text)["_warnings"]
+        warnings = parse_config(text, profiles=_snapshot())["_warnings"]
     except ConfigError as e:
         if not force:
             raise

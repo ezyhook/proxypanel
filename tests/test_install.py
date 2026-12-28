@@ -41,6 +41,8 @@ def test_arch_install_and_update(tmp_path):
     assert "Hyprland" in result.stdout
     assert "--user enable pp-panel.service" in (tmp_path / "systemctl.log").read_text()
     assert (tmp_path / ".local/bin/pp-run").resolve() == tmp_path / "main/bin/pp-run"
+    for module in ("awg.py", "awg_profiles.py", "awg_probe.py", "awg_build.py"):
+        assert (tmp_path / "main/.local/share/proxypanel" / module).read_bytes() == (INSTALL.parent / module).read_bytes()
     config = tmp_path / "main/.config/proxypanel/proxies.yaml"
     assert config.stat().st_mode & 0o777 == 0o600
     config.write_text("tunnels: {}\n")
